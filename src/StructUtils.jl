@@ -1251,6 +1251,45 @@ else
     mem(n) = Memory{Any}(undef, n)
 end
 
+# Holds the field values of a struct or NamedTuple target while its source is read.
+# `FieldValuesN` has one field per target field, declared with the target's field type,
+# so a value is stored as it is; a `Memory{Any}` boxes every value that is not already a
+# heap object (numbers, dates, immutable structs). Bit `i - 1` of `assigned` is set once
+# target field `i` holds a value.
+abstract type FieldValues end
+
+const _MAXFIELDVALUES = 64
+
+for n = 1:_MAXFIELDVALUES
+    name = Symbol(:FieldValues, n)
+    params = [Symbol(:T, i) for i = 1:n]
+    fields = [:($(Symbol(:v, i))::$(params[i])) for i = 1:n]
+    @eval mutable struct $name{$(params...)} <: FieldValues
+        assigned::UInt64
+        $(fields...)
+        $name{$(params...)}() where {$(params...)} = new{$(params...)}(UInt64(0))
+    end
+end
+
+const _FIELDVALUES = Tuple(getfield(@__MODULE__, Symbol(:FieldValues, n)) for n = 1:_MAXFIELDVALUES)
+
+# The storage for the field values of target `T`: a `FieldValuesN` for a concrete type
+# with 1 to `_MAXFIELDVALUES` fields, else a `Memory{Any}` (`Vector{Any}` before 1.11).
+@generated function fieldvalues(::Type{T}) where {T}
+    isconcretetype(T) || return :(mem(fieldcount(T)))
+    n = fieldcount(T)
+    1 <= n <= _MAXFIELDVALUES || return :(mem($n))
+    types = Any[]
+    for i = 1:n
+        push!(types, fieldtype(T, i))
+    end
+    FV = _FIELDVALUES[n]{types...}
+    return :($FV())
+end
+
+@inline Base.isassigned(x::FieldValues, i::Int) = (getfield(x, :assigned) >> (i - 1)) & 0x1 == 0x1
+@inline Base.getindex(x::FieldValues, i::Int) = getfield(x, i + 1)
+
 # The value for a field the source did not supply: its declared default converted to the
 # field type, as the type's constructor converts it, else the null its type admits
 # (`nothing` first, so `Union{Missing,Nothing,T}` matches `lift`), else an error naming the
@@ -1423,6 +1462,14 @@ end
 
 setval!(vals::T, x, i) where {T} = _setfield!(vals, i, x)
 
+# The assertion raises the same `TypeError` that building the target from a
+# `Memory{Any}` raises for a value of the wrong type.
+@inline function setval!(vals::FieldValues, x, i)
+    setfield!(vals, i + 1, x::fieldtype(typeof(vals), i + 1))
+    setfield!(vals, :assigned, getfield(vals, :assigned) | (UInt64(1) << (i - 1)))
+    return
+end
+
 # Struct-shaped targets are filled by a FieldSink: a source key is matched to
 # a field index (see `cursorhit`/`matchscan` below), then the generated
 # `applyfield!` ladder dispatches the index to a `make` call on that field's
@@ -1461,7 +1508,7 @@ orderedfields(::StructStyle) = false
 @inline fieldcursor(style, ::FieldMetadata) = NoCursor()
 
 struct FieldSink{T,S,V,M,C}
-    vals::V           # Memory{Any} (immutable/NamedTuple targets) or the instance itself (noarg)
+    vals::V           # `fieldvalues(T)` (immutable/NamedTuple targets) or the instance itself (noarg)
     style::S
     metadata::M       # empty marker or per-field tag NamedTuples, fetched once per `make`
     cursor::C         # NoCursor, or source-owned ordered-key cursor storage
@@ -1628,24 +1675,32 @@ function (f::FieldSink{T,S,V,M,C})(k, v) where {T,S,V,M,C}
     return applyfield!(f, i, v)
 end
 
-# Build the sink for one make of `T` (tags fetched exactly once per make) and
-# run the source through it. Generic sources use an allocation-free NoCursor;
-# source integrations can provide private cursor storage for owned key types.
+# Build the sink for one make of `T` (tags fetched exactly once per make), run the
+# source through it, and return the field values and the source's state. `vals` is a
+# noarg target's instance, or `nothing` for new `fieldvalues(T)` storage. The storage is
+# made here rather than by `makestruct` because its type differs between nesting
+# levels, and inference widens an argument that differs on a call repeated at every
+# level (see `_MAXHEIGHT`); `_sinkcall` is a different method at each level.
+# Generic sources use an allocation-free NoCursor; source integrations can provide
+# private cursor storage for owned key types.
 function fillfields!(style::StructStyle, ::Type{T}, vals, source) where {T}
+    store = vals === nothing ? fieldvalues(T) : vals
     tags = _fieldtagtuple(style, T, fieldnamesymbols(T))
     metadata = fieldmetadata(tags)
     cursor = fieldcursor(style, metadata)
+    sink = FieldSink{T}(store, style, metadata, cursor)
     @static if VERSION >= v"1.11"
-        return _sinkcall(_heightval(T), style, FieldSink{T}(vals, style, metadata, cursor), source)
+        st = _sinkcall(_heightval(T), style, sink, source)
     else
-        return applyeach(style, FieldSink{T}(vals, style, metadata, cursor), source)
+        st = applyeach(style, sink, source)
     end
+    return store, st
 end
 
 makenoarg(style, ::Type{T}, source) where {T} = makenoarg(style, initialize(style, T, source), source)
 
 function makenoarg(style, y::T, source) where {T}
-    st = fillfields!(style, T, y, source)
+    _, st = fillfields!(style, T, y, source)
     return y, st
 end
 
@@ -1677,8 +1732,7 @@ end
 end
 
 function makestruct(style, ::Type{T}, source) where {T}
-    vals = mem(fieldcount(T))
-    st = fillfields!(style, T, vals, source)
+    vals, st = fillfields!(style, T, nothing, source)
     if T <: NamedTuple
         return T(_tuple(T, vals, style)), st
     else
