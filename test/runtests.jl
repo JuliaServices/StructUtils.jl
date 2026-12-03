@@ -807,6 +807,22 @@ end
     @test_throws ArgumentError StructUtils.make(NT, Dict("b" => 9), NamedTupleDefaultStyle())
 end
 
+makeunboxed(src) = StructUtils.make(UnboxedFields, src)
+
+@testset "field values are held unboxed while a struct is made" begin
+    src = (a=123456, b=2.5, c=Date(2020, 1, 2), d=654321)
+    @test makeunboxed(src) == UnboxedFields(123456, 2.5, Date(2020, 1, 2), 654321)
+    # a `Memory{Any}` and a box for each of the four values before; now at most the storage
+    @test @allocations(makeunboxed(src)) <= 1
+    @test StructUtils.make(UnboxedFields, Dict("a" => 1, "b" => 2.0, "c" => Date(2020))) ==
+        UnboxedFields(1, 2.0, Date(2020), nothing)
+    x = StructUtils.make(Fields64, Dict("f$i" => i for i = 1:64))
+    @test x isa Fields64 && all(i -> getfield(x, i) == i, 1:64)
+    y = StructUtils.make(Fields65, Dict("f$i" => i for i = 2:2:65))
+    @test y isa Fields65 && all(i -> getfield(y, i) == (iseven(i) ? i : -i), 1:65)
+    @test_throws TypeError StructUtils.make(WrongLift, Dict("x" => "1"))
+end
+
 @testset "applyeach lowers every key and index" begin
     keys(x) = (ks = Any[]; StructUtils.applyeach(StringKeyStyle(), (k, v) -> push!(ks, k), x); ks)
     @test keys([10, 20]) == ["1", "2"]
