@@ -807,6 +807,26 @@ end
     @test_throws ArgumentError StructUtils.make(NT, Dict("b" => 9), NamedTupleDefaultStyle())
 end
 
+makeone(src) = StructUtils.make(OneBoxable, src)
+makeeight(src) = StructUtils.make(EightBoxable, src)
+
+@testset "field values are held unboxed while a struct is made" begin
+    one = (a=654321,)
+    eight = (a=654321, b=123456, c=2.5, d=Date(2020, 1, 2), e=DateTime(2020, 1, 2, 3),
+        f=Int32(123456), g=1.5f0, h=UInt64(123456))
+    @test makeone(one) == OneBoxable(654321)
+    @test makeeight(eight) == EightBoxable(values(eight)...)
+    # eight fields cost at most the storage more than one field; a `Memory{Any}` boxed each value
+    @test @allocations(makeeight(eight)) <= @allocations(makeone(one)) + 1
+    @test StructUtils.make(EightBoxable, Dict("b" => 1, "c" => 2.0, "d" => Date(2020), "e" => DateTime(2020),
+        "f" => 3, "g" => 4.0, "h" => 5)) == EightBoxable(nothing, 1, 2.0, Date(2020), DateTime(2020), 3, 4.0f0, 5)
+    x = StructUtils.make(Fields64, Dict("f$i" => i for i = 1:64))
+    @test x isa Fields64 && all(i -> getfield(x, i) == i, 1:64)
+    y = StructUtils.make(Fields65, Dict("f$i" => i for i = 2:2:65))
+    @test y isa Fields65 && all(i -> getfield(y, i) == (iseven(i) ? i : -i), 1:65)
+    @test_throws TypeError StructUtils.make(WrongLift, Dict("x" => "1"))
+end
+
 @testset "applyeach lowers every key and index" begin
     keys(x) = (ks = Any[]; StructUtils.applyeach(StringKeyStyle(), (k, v) -> push!(ks, k), x); ks)
     @test keys([10, 20]) == ["1", "2"]
