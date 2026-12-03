@@ -807,6 +807,24 @@ end
     @test_throws ArgumentError StructUtils.make(NT, Dict("b" => 9), NamedTupleDefaultStyle())
 end
 
+fieldkeys(st, x) = (ks = Any[]; StructUtils.applyeach(st, (k, v) -> push!(ks, k), x); ks)
+walkfields(c, x) = StructUtils.applyeach(FieldNameStyle(), c, x)
+
+@testset "lowerfieldname gives the keys of untagged struct fields" begin
+    x = NamedFields(1, 2, 3, 4)
+    @test fieldkeys(FieldNameStyle(), x) == ["a", "B", "c", "d"]
+    @test fieldkeys(StructUtils.DefaultStyle(), x) == [:a, "B", :c, :d]
+    @test fieldkeys(FieldNameStyle(), (10, 20)) == [1, 2]  # a Tuple's keys are its indices
+    @test fieldkeys(FieldNameStyle(), (a=1, b=2)) == ["a", "b"]
+    # the strings are made when `applyeach` compiles; `lowerkey` alone makes one per untagged
+    # field per call (three here). Julia 1.10 allocates once more in the full suite.
+    c = KeyBytes(0)
+    walkfields(c, x)
+    c.n = 0
+    @test @allocations(walkfields(c, x)) <= 1
+    @test c.n == 4  # one walk, four one-byte keys
+end
+
 @testset "applyeach lowers every key and index" begin
     keys(x) = (ks = Any[]; StructUtils.applyeach(StringKeyStyle(), (k, v) -> push!(ks, k), x); ks)
     @test keys([10, 20]) == ["1", "2"]
