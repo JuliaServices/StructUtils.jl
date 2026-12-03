@@ -807,6 +807,19 @@ end
     @test_throws ArgumentError StructUtils.make(NT, Dict("b" => 9), NamedTupleDefaultStyle())
 end
 
+@testset "applyeach lowers every key and index" begin
+    keys(x) = (ks = Any[]; StructUtils.applyeach(StringKeyStyle(), (k, v) -> push!(ks, k), x); ks)
+    @test keys([10, 20]) == ["1", "2"]
+    @test keys((10, 20)) == ["1", "2"]
+    @test keys(Set([10])) == ["1"]
+    @test keys((x for x in [10, 20])) == ["1", "2"]
+    @test keys(Core.svec(10, 20)) == ["1", "2"]
+    @test keys(Union{Int,String}[10, "a"]) == ["1", "2"]
+    @test keys(Vector{Any}(undef, 2)) == ["1", "2"]
+    @test keys((a=1,)) == ["a"]
+    @test keys(Dict(:a => 1)) == ["a"]
+end
+
 fieldkeys(st, x) = (ks = Any[]; StructUtils.applyeach(st, (k, v) -> push!(ks, k), x); ks)
 walkfields(c, x) = StructUtils.applyeach(FieldNameStyle(), c, x)
 
@@ -823,19 +836,6 @@ walkfields(c, x) = StructUtils.applyeach(FieldNameStyle(), c, x)
     c.n = 0
     @test @allocations(walkfields(c, x)) <= 1
     @test c.n == 4  # one walk, four one-byte keys
-end
-
-@testset "applyeach lowers every key and index" begin
-    keys(x) = (ks = Any[]; StructUtils.applyeach(StringKeyStyle(), (k, v) -> push!(ks, k), x); ks)
-    @test keys([10, 20]) == ["1", "2"]
-    @test keys((10, 20)) == ["1", "2"]
-    @test keys(Set([10])) == ["1"]
-    @test keys((x for x in [10, 20])) == ["1", "2"]
-    @test keys(Core.svec(10, 20)) == ["1", "2"]
-    @test keys(Union{Int,String}[10, "a"]) == ["1", "2"]
-    @test keys(Vector{Any}(undef, 2)) == ["1", "2"]
-    @test keys((a=1,)) == ["a"]
-    @test keys(Dict(:a => 1)) == ["a"]
 end
 
 @testset "applyeach reads defaults only for undefined fields" begin

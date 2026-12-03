@@ -396,6 +396,22 @@ StructUtils.applyeach(::PinStyle, f, p::Pinned) = f("x", p.x)
 struct StringKeyStyle <: StructUtils.StructStyle end
 StructUtils.lowerkey(::StringKeyStyle, x) = string(x)
 
+# A style whose keys are strings and that takes struct field names from `lowerfieldname`.
+struct FieldNameStyle <: StructUtils.StructStyle end
+StructUtils.lowerkey(::FieldNameStyle, s::Symbol) = String(s)
+StructUtils.lowerfieldname(::FieldNameStyle, ::Symbol, str::String) = str
+@tags struct NamedFields
+    a::Int
+    b::Int &(name="B",)
+    c::Int
+    d::Int
+end
+# Uses each key, so a key made per call cannot be optimized away.
+mutable struct KeyBytes
+    n::Int
+end
+(c::KeyBytes)(k, v) = (c.n += sizeof(k); nothing)
+
 # A field wider than inference splits (four members) and a same-shaped array element type.
 struct WideUnion
     v::Union{Nothing,Int,String,Float64,Bool}
@@ -440,19 +456,3 @@ mutable struct UndefWithDefault
     UndefWithDefault() = new()
 end
 StructUtils.fielddefaults(::StructUtils.StructStyle, ::Type{UndefWithDefault}) = (b="dflt",)
-
-# A style whose keys are strings and that takes struct field names from `lowerfieldname`.
-struct FieldNameStyle <: StructUtils.StructStyle end
-StructUtils.lowerkey(::FieldNameStyle, s::Symbol) = String(s)
-StructUtils.lowerfieldname(::FieldNameStyle, ::Symbol, str::String) = str
-@tags struct NamedFields
-    a::Int
-    b::Int &(name="B",)
-    c::Int
-    d::Int
-end
-# Uses each key, so a key made per call cannot be optimized away.
-mutable struct KeyBytes
-    n::Int
-end
-(c::KeyBytes)(k, v) = (c.n += sizeof(k); nothing)
