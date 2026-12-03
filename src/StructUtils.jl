@@ -1675,32 +1675,31 @@ function (f::FieldSink{T,S,V,M,C})(k, v) where {T,S,V,M,C}
     return applyfield!(f, i, v)
 end
 
-# Build the sink for one make of `T` (tags fetched exactly once per make), run the
-# source through it, and return the field values and the source's state. `vals` is a
-# noarg target's instance, or `nothing` for new `fieldvalues(T)` storage. The storage is
-# made here rather than by `makestruct` because its type differs between nesting
-# levels, and inference widens an argument that differs on a call repeated at every
-# level (see `_MAXHEIGHT`); `_sinkcall` is a different method at each level.
-# Generic sources use an allocation-free NoCursor; source integrations can provide
-# private cursor storage for owned key types.
+# The sink for one make of `T` (tags fetched exactly once per make). Generic sources
+# use an allocation-free NoCursor; source integrations can provide private cursor
+# storage for owned key types.
+@inline function fieldsink(style::StructStyle, ::Type{T}, vals) where {T}
+    metadata = fieldmetadata(_fieldtagtuple(style, T, fieldnamesymbols(T)))
+    return FieldSink{T}(vals, style, metadata, fieldcursor(style, metadata))
+end
+
+# Run the source through the sink for `T`. The method that calls `_sinkcall` (this one,
+# or `makestruct`) also builds the sink and its storage: passed to another method first,
+# their types, which change with every nesting level, would be arguments of a call that
+# repeats at every level, and inference widens those (see `_MAXHEIGHT`).
 function fillfields!(style::StructStyle, ::Type{T}, vals, source) where {T}
-    store = vals === nothing ? fieldvalues(T) : vals
-    tags = _fieldtagtuple(style, T, fieldnamesymbols(T))
-    metadata = fieldmetadata(tags)
-    cursor = fieldcursor(style, metadata)
-    sink = FieldSink{T}(store, style, metadata, cursor)
+    sink = fieldsink(style, T, vals)
     @static if VERSION >= v"1.11"
-        st = _sinkcall(_heightval(T), style, sink, source)
+        return _sinkcall(_heightval(T), style, sink, source)
     else
-        st = applyeach(style, sink, source)
+        return applyeach(style, sink, source)
     end
-    return store, st
 end
 
 makenoarg(style, ::Type{T}, source) where {T} = makenoarg(style, initialize(style, T, source), source)
 
 function makenoarg(style, y::T, source) where {T}
-    _, st = fillfields!(style, T, y, source)
+    st = fillfields!(style, T, y, source)
     return y, st
 end
 
@@ -1732,7 +1731,14 @@ end
 end
 
 function makestruct(style, ::Type{T}, source) where {T}
-    vals, st = fillfields!(style, T, nothing, source)
+    # `fillfields!` with storage made here; see `fillfields!` for why it is not passed in
+    vals = fieldvalues(T)
+    sink = fieldsink(style, T, vals)
+    @static if VERSION >= v"1.11"
+        st = _sinkcall(_heightval(T), style, sink, source)
+    else
+        st = applyeach(style, sink, source)
+    end
     if T <: NamedTuple
         return T(_tuple(T, vals, style)), st
     else
