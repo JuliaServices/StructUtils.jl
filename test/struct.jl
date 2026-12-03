@@ -441,13 +441,20 @@ mutable struct UndefWithDefault
 end
 StructUtils.fielddefaults(::StructUtils.StructStyle, ::Type{UndefWithDefault}) = (b="dflt",)
 
-# One field of each kind that a `Memory{Any}` would box: a number outside Julia's
-# small-integer box cache, a float, a date, and an isbits union.
-struct UnboxedFields
-    a::Int
-    b::Float64
-    c::Date
-    d::Union{Nothing,Int}
+# Values a `Memory{Any}` boxes (numbers outside Julia's small-integer box cache,
+# floats, dates, an isbits union): one such field, and eight.
+struct OneBoxable
+    a::Union{Nothing,Int}
+end
+struct EightBoxable
+    a::Union{Nothing,Int}
+    b::Int
+    c::Float64
+    d::Date
+    e::DateTime
+    f::Int32
+    g::Float32
+    h::UInt64
 end
 # The most fields one typed storage holds, and one more.
 @eval struct Fields64

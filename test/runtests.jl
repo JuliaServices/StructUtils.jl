@@ -807,15 +807,19 @@ end
     @test_throws ArgumentError StructUtils.make(NT, Dict("b" => 9), NamedTupleDefaultStyle())
 end
 
-makeunboxed(src) = StructUtils.make(UnboxedFields, src)
+makeone(src) = StructUtils.make(OneBoxable, src)
+makeeight(src) = StructUtils.make(EightBoxable, src)
 
 @testset "field values are held unboxed while a struct is made" begin
-    src = (a=123456, b=2.5, c=Date(2020, 1, 2), d=654321)
-    @test makeunboxed(src) == UnboxedFields(123456, 2.5, Date(2020, 1, 2), 654321)
-    # a `Memory{Any}` and a box for each of the four values before; now at most the storage
-    @test @allocations(makeunboxed(src)) <= 1
-    @test StructUtils.make(UnboxedFields, Dict("a" => 1, "b" => 2.0, "c" => Date(2020))) ==
-        UnboxedFields(1, 2.0, Date(2020), nothing)
+    one = (a=654321,)
+    eight = (a=654321, b=123456, c=2.5, d=Date(2020, 1, 2), e=DateTime(2020, 1, 2, 3),
+        f=Int32(123456), g=1.5f0, h=UInt64(123456))
+    @test makeone(one) == OneBoxable(654321)
+    @test makeeight(eight) == EightBoxable(values(eight)...)
+    # eight fields cost at most the storage more than one field; a `Memory{Any}` boxed each value
+    @test @allocations(makeeight(eight)) <= @allocations(makeone(one)) + 1
+    @test StructUtils.make(EightBoxable, Dict("b" => 1, "c" => 2.0, "d" => Date(2020), "e" => DateTime(2020),
+        "f" => 3, "g" => 4.0, "h" => 5)) == EightBoxable(nothing, 1, 2.0, Date(2020), DateTime(2020), 3, 4.0f0, 5)
     x = StructUtils.make(Fields64, Dict("f$i" => i for i = 1:64))
     @test x isa Fields64 && all(i -> getfield(x, i) == i, 1:64)
     y = StructUtils.make(Fields65, Dict("f$i" => i for i = 2:2:65))
