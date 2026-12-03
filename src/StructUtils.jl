@@ -427,6 +427,18 @@ lowerkey(::StructStyle, x) = lowerkey(x)
 lowerkey(x) = x
 
 """
+    StructUtils.lowerfieldname(style::StructStyle, name::Symbol, str::String)
+
+Return the key [`StructUtils.applyeach`](@ref) passes for the struct field `name` when
+the field has no `name` tag. This is an internal, experimental integration hook. `str` is
+`String(name)`, made once when `applyeach` is compiled for the struct type, so a style
+whose keys are strings can return it rather than make a new `String` for every field on
+every call. The default is `lowerkey(style, name)`; a method must return a key equal to
+what `lowerkey(style, name)` returns.
+"""
+lowerfieldname(st::StructStyle, name::Symbol, str::String) = lowerkey(st, name)
+
+"""
     StructUtils.lift(::Type{T}, x) -> T
     StructUtils.lift(::StructStyle, ::Type{T}, x) -> Tuple{T, Any}
 
@@ -863,16 +875,18 @@ function applyeach(st::StructStyle, f, x::T) where {T}
     if @generated
         N = fieldcount(T)
         ex = Expr(:block)
-        keyex = :(lowerkey(st, fname))
         for i = 1:N
             fname = Meta.quot(fieldname(T, i))
+            # a Tuple's field names are its indices
+            namekey = fieldname(T, i) isa Symbol ?
+                :(lowerfieldname(st, $fname, $(String(fieldname(T, i))))) : :(lowerkey(st, $fname))
+            keyex = :(haskey(ftags, :name) ? lowerkey(st, ftags.name) : $namekey)
             FT = fieldtype(T, i)
             valex = FT isa Union ? :(_applysplit(f, $keyex, getfield(x, $i), $FT, st, ftags)) :
                                    :(f($keyex, lower(st, getfield(x, $i), ftags)))
             push!(ex.args, quote
                 ftags = fieldtags(st, T, $fname)
                 if !haskey(ftags, :ignore) || !ftags.ignore
-                    fname = get(ftags, :name, $fname)
                     ret = if isdefined(x, $i)
                         $valex
                     else
@@ -894,7 +908,8 @@ function applyeach(st::StructStyle, f, x::T) where {T}
             fname = fieldname(T, i)
             ftags = fieldtags(st, T, fname)
             if !haskey(ftags, :ignore) || !ftags.ignore
-                key = lowerkey(st, get(ftags, :name, fname))
+                key = haskey(ftags, :name) ? lowerkey(st, ftags.name) :
+                      fname isa Symbol ? lowerfieldname(st, fname, String(fname)) : lowerkey(st, fname)
                 ret = if isdefined(x, i)
                     f(key, lower(st, getfield(x, i), ftags))
                 else
