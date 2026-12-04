@@ -71,3 +71,45 @@ struct Nested4; x::Vector{Nested3}; m::Dict{String,Int}; end
         @test isempty(widened)
     end
 end
+
+abstract type UnrelatedPolyA end
+struct UnrelatedLeafA1 <: UnrelatedPolyA; a::Int; end
+struct UnrelatedLeafA2 <: UnrelatedPolyA; b::String; end
+StructUtils.@choosetype UnrelatedPolyA x -> x.leaf == "a" ? UnrelatedLeafA1 : UnrelatedLeafA2
+
+abstract type UnrelatedPolyB end
+struct UnrelatedLeafB1 <: UnrelatedPolyB; c::Int; end
+struct UnrelatedLeafB2 <: UnrelatedPolyB; d::String; end
+StructUtils.@choosetype UnrelatedPolyB x -> x.leaf == "c" ? UnrelatedLeafB1 : UnrelatedLeafB2
+
+struct UnionAllDictHolder
+    d::Union{Nothing, Dict}
+    m::Union{Missing, Nothing, Dict}
+end
+
+@tags struct ChooseTypeAnyHolder
+    id::Int
+    any::Any &(choosetype=x -> x.leaf == "i" ? @NamedTuple{k::String, v::Int} :
+                               x.leaf == "s" ? @NamedTuple{k::String, v::String} :
+                               @NamedTuple{k::String, v::Int, w::String},)
+end
+
+@testset "union-all and choosetype fields infer without widening to unrelated methods" begin
+    h = StructUtils.make(UnionAllDictHolder, nested_obj("d" => nested_obj("a" => nested_leaf("1"))))
+    @test h.d isa Dict && h.d["a"].leaf == "1" && h.m === nothing
+    @test StructUtils.make(ChooseTypeAnyHolder, nested_obj("id" => nested_leaf("1"), "any" => nested_obj("k" => nested_leaf("x"), "v" => nested_leaf("2"), "w" => nested_leaf("z")))) ==
+          ChooseTypeAnyHolder(1, (k="x", v=2, w="z"))
+    if VERSION >= v"1.11"
+        leaked = Any[]
+        for fn in (StructUtils.make, StructUtils._make_union, StructUtils.applyeach)
+            for m in methods(fn), mi in Base.specializations(m)
+                s = string(mi.specTypes)
+                occursin("NestedSource", s) || continue
+                if occursin("UnrelatedLeafA", s) || occursin("UnrelatedLeafB", s) || occursin(", Val,", s)
+                    push!(leaked, mi.specTypes)
+                end
+            end
+        end
+        @test isempty(leaked)
+    end
+end
