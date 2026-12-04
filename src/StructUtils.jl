@@ -1167,41 +1167,44 @@ end
 end
 
 # Keep normal `make` dispatch at the public boundary so exact custom methods
-# and `@choosetype` methods win first. The concrete `Val{T}` token then gives
-# the default implementation a specialized signature even when `T` is a
-# Union, which avoids duplicating Union behavior in generated field code.
+# and `@choosetype` methods win first. Only Union targets are routed through a
+# concrete `Val{T}` token (`_make_union`), so non-Union targets stay on `Type{T}`
+# and peeling a Union (e.g. `Union{Nothing, Dict}` -> `Dict`) does not re-enter
+# `_make_union` and widen `Val{T}` to bare `Val`.
 function make(style::StructStyle, ::Type{T}, source, tags) where {T}
-    return _make(style, Val{T}(), source, tags)
-end
-
-function _make(style::StructStyle, ::Val{T}, source, tags) where {T}
     if haskey(tags, :choosetype)
         return make(style, tags.choosetype(source), source, _delete(tags, :choosetype))
     end
-    if T !== Any
-        if _isuniontype(T)
-            selected = _specialuniontype(style, T, source)
-            selected === nothing || return make(style, selected, source, tags)
-        end
-        if T >: Missing && T !== Missing
-            if nulllike(style, source)
-                return make(style, Missing, source, tags)
-            else
-                return make(style, nonmissingtype(T), source, tags)
-            end
-        elseif T >: Nothing && T !== Nothing
-            if nulllike(style, source)
-                return make(style, Nothing, source, tags)
-            else
-                return make(style, Base.nonnothingtype(T), source, tags)
-            end
-        end
-        if _isuniontype(T)
-            selected = _uniontype(style, T, source)
-            selected === nothing || return make(style, selected, source, tags)
-        end
+    if T !== Any && _isuniontype(T)
+        return _make_union(style, Val{T}(), source, tags)
     end
     # a `lift` tag decides the value for any field type, structural ones included
+    if !haskey(tags, :lift) && (T <: Tuple || dictlike(style, T) || arraylike(style, T) || noarg(style, T) || structlike(style, T))
+        return make(style, T, source)
+    else
+        return lift(style, T, source, tags)
+    end
+end
+
+function _make_union(style::StructStyle, ::Val{T}, source, tags) where {T}
+    selected = _specialuniontype(style, T, source)
+    selected === nothing || return make(style, selected, source, tags)
+    if T >: Missing && T !== Missing
+        if nulllike(style, source)
+            return make(style, Missing, source, tags)
+        else
+            U = (T >: Nothing && T !== Union{Missing, Nothing}) ? nonmissingtype(Base.nonnothingtype(T)) : nonmissingtype(T)
+            return make(style, U, source, tags)
+        end
+    elseif T >: Nothing && T !== Nothing
+        if nulllike(style, source)
+            return make(style, Nothing, source, tags)
+        else
+            return make(style, Base.nonnothingtype(T), source, tags)
+        end
+    end
+    selected = _uniontype(style, T, source)
+    selected === nothing || return make(style, selected, source, tags)
     if !haskey(tags, :lift) && (T <: Tuple || dictlike(style, T) || arraylike(style, T) || noarg(style, T) || structlike(style, T))
         return make(style, T, source)
     else
@@ -1633,6 +1636,8 @@ function _structheight(@nospecialize(T), path::Vector{Any}, memo::IdDict{Any,Int
                 h = max(h, _structheight(fieldtype(T, i), path, memo))
             end
             h += 1
+        elseif isabstracttype(T) && T !== Any && !(T <: Number || T <: AbstractString || T <: AbstractChar || T <: AbstractPattern || T <: Dates.TimeType)
+            h = _MAXHEIGHT
         end
     end
     pop!(path)
@@ -1645,17 +1650,33 @@ _structheight(@nospecialize(T)) = _structheight(T, Any[], IdDict{Any,Int}())
 
 @generated _heightval(::Type{T}) where {T} = Val(_structheight(T))
 
+@inline _haschoosetype(::NoFieldMetadata) = false
+@generated function _haschoosetype(::FieldMetadata{FT}) where {FT}
+    if FT isa DataType && FT <: Tuple
+        for t in FT.parameters
+            if t isa DataType && t <: NamedTuple && :choosetype in t.parameters[1]
+                return true
+            end
+        end
+    end
+    return false
+end
+
+@inline _sinkheight(::Type{T}, metadata) where {T} =
+    _haschoosetype(metadata) ? Val(_MAXHEIGHT) : _heightval(T)
+
 for h = 0:_MAXHEIGHT
+    @eval @inline _fieldcall(::Val{$h}, style, ::Type{T}, v, tags::@NamedTuple{}) where {T} = make(style, T, v, tags)
     @eval @inline _fieldcall(::Val{$h}, style, ::Type{T}, v, tags) where {T} = make(style, T, v, tags)
     @eval @inline _sinkcall(::Val{$h}, style, sink, source) = applyeach(style, sink, source)
 end
 
 # Splice each field type as a literal. Normal `make` dispatch remains visible,
-# including exact custom methods; its default path uses `_make`'s concrete
+# including exact custom methods; its default path uses `_make_union`'s concrete
 # `Val{T}` token for Union targets.
 function _fieldmake(j::Int, @nospecialize(ft))
     @static if VERSION >= v"1.11"
-        return :(_fieldcall(_heightval(T), f.style, $ft, v, sinktag(f.metadata, $j)))
+        return :(_fieldcall(_sinkheight(T, f.metadata), f.style, $ft, v, sinktag(f.metadata, $j)))
     else
         return :(make(f.style, $ft, v, sinktag(f.metadata, $j)))
     end
@@ -1705,7 +1726,7 @@ end
 function fillfields!(style::StructStyle, ::Type{T}, vals, source) where {T}
     sink = fieldsink(style, T, vals)
     @static if VERSION >= v"1.11"
-        return _sinkcall(_heightval(T), style, sink, source)
+        return _sinkcall(_sinkheight(T, sink.metadata), style, sink, source)
     else
         return applyeach(style, sink, source)
     end
@@ -1750,7 +1771,7 @@ function makestruct(style, ::Type{T}, source) where {T}
     vals = fieldvalues(T)
     sink = fieldsink(style, T, vals)
     @static if VERSION >= v"1.11"
-        st = _sinkcall(_heightval(T), style, sink, source)
+        st = _sinkcall(_sinkheight(T, sink.metadata), style, sink, source)
     else
         st = applyeach(style, sink, source)
     end
