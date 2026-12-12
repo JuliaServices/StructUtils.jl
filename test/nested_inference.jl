@@ -31,7 +31,8 @@ StructUtils.lift(::Type{Int}, x::NestedSource) = parse(Int, x.leaf)
 # Levels alternate between untagged and tagged, because a tagged struct inside an untagged one
 # is what widens `applyeach` without the sink wrapper. Each level holds a vector of the level
 # below next to a Dict, the shape from #98.
-struct Nested0; s::String; end
+abstract type NestedLeaf end
+struct Nested0; s::NestedLeaf; end
 @tags struct Nested1; x::Vector{Nested0} &(name="xs",); m::Dict{String,Int}; end
 struct Nested2; x::Vector{Nested1}; m::Dict{String,Int}; end
 @tags struct Nested3; x::Vector{Nested2} &(name="xs",); m::Dict{String,Int}; end

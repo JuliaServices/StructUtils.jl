@@ -1635,7 +1635,9 @@ function _structheight(@nospecialize(T), path::Vector{Any}, memo::IdDict{Any,Int
             end
             h += 1
         elseif isabstracttype(T) && T !== Any && !(T <: Number || T <: AbstractString || T <: AbstractChar || T <: AbstractPattern || T <: Dates.TimeType)
-            h = _MAXHEIGHT
+            # Reserve height 1 for a concrete leaf selected by @choosetype
+            # without collapsing all enclosing structs onto the same wrapper.
+            h = max(h, 1)
         end
     end
     pop!(path)
