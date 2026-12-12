@@ -1167,10 +1167,9 @@ end
 end
 
 # Keep normal `make` dispatch at the public boundary so exact custom methods
-# and `@choosetype` methods win first. Only Union targets are routed through a
-# concrete `Val{T}` token (`_make_union`), so non-Union targets stay on `Type{T}`
-# and peeling a Union (e.g. `Union{Nothing, Dict}` -> `Dict`) does not re-enter
-# `_make_union` and widen `Val{T}` to bare `Val`.
+# and `@choosetype` methods win after each nullable member is removed. Only
+# wrap Union targets in `Val{T}`. Re-entering `_make_union` with a UnionAll
+# such as `Dict` can widen `Val{Dict}` to bare `Val` during inference.
 function make(style::StructStyle, ::Type{T}, source, tags) where {T}
     if haskey(tags, :choosetype)
         return make(style, tags.choosetype(source), source, _delete(tags, :choosetype))
@@ -1193,8 +1192,7 @@ function _make_union(style::StructStyle, ::Val{T}, source, tags) where {T}
         if nulllike(style, source)
             return make(style, Missing, source, tags)
         else
-            U = (T >: Nothing && T !== Union{Missing, Nothing}) ? nonmissingtype(Base.nonnothingtype(T)) : nonmissingtype(T)
-            return make(style, U, source, tags)
+            return make(style, nonmissingtype(T), source, tags)
         end
     elseif T >: Nothing && T !== Nothing
         if nulllike(style, source)
