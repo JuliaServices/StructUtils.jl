@@ -135,6 +135,14 @@ let fields = join(("g$i::Int" for i in 1:64), "\n")
 end
 
 @testset "struct construction regressions" begin
+    @testset "field name tuples" begin
+        for names in ((), (:α, Symbol("first name"), :end), ntuple(i -> Symbol(:item, i), 64))
+            T = NamedTuple{names,NTuple{length(names),Int}}
+            @test StructUtils.fieldnamesymbols(T) === names
+            @test StructUtils.fieldnamestrings(T) == map(String, names)
+        end
+    end
+
     @testset "inner constructor executes" begin
         @test StructUtils.make(Positive, (x=3,)) == Positive(3)
         @test_throws ArgumentError StructUtils.make(Positive, (x=-1,))

@@ -1453,20 +1453,19 @@ end
 # specific to `Type{T}`, so running the generator would trigger fresh
 # inference of `collect(Generator{...})` for every target type (measured at
 # ~5-10ms per closure per type)
+
+# Quoting the whole tuple lets callers index a literal without first storing
+# every field name in a temporary tuple on the stack.
 @generated function fieldnamestrings(::Type{T}) where {T}
-    t = Expr(:tuple)
-    for i = 1:fieldcount(T)
-        push!(t.args, String(fieldname(T, i)))
+    names = String[]
+    for i in 1:fieldcount(T)
+        push!(names, String(fieldname(T, i)))
     end
-    return t
+    return QuoteNode(Tuple(names))
 end
 
 @generated function fieldnamesymbols(::Type{T}) where {T}
-    t = Expr(:tuple)
-    for i = 1:fieldcount(T)
-        push!(t.args, QuoteNode(fieldname(T, i)))
-    end
-    return t
+    return QuoteNode(fieldnames(T))
 end
 
 if VERSION < v"1.11"
