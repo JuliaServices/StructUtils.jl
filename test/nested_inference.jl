@@ -102,7 +102,7 @@ end
           ChooseTypeAnyHolder(1, (k="x", v=2, w="z"))
     if VERSION >= v"1.11"
         leaked = Any[]
-        for fn in (StructUtils.make, StructUtils._make_union, StructUtils.applyeach)
+        for fn in (StructUtils.make, StructUtils._make_chosen, StructUtils._make_union, StructUtils.applyeach)
             for m in methods(fn), mi in Base.specializations(m)
                 s = string(mi.specTypes)
                 occursin("NestedSource", s) || continue
@@ -113,4 +113,17 @@ end
         end
         @test isempty(leaked)
     end
+end
+
+struct NestedCount <: NestedLeaf; n::Int; end
+struct NestedText <: NestedLeaf; text::String; end
+StructUtils.@choosetype NestedLeaf x -> "n" in x.keys ? NestedCount : NestedText
+
+@testset "nested abstract fields select a concrete leaf for each element" begin
+    xs = nested_arr(nested_obj("s" => nested_obj("n" => nested_leaf("2"))),
+                    nested_obj("s" => nested_obj("text" => nested_leaf("abc"))))
+    src = nested_obj("xs" => xs, "m" => nested_obj())
+    rows = StructUtils.make(Nested1, src).x
+    @test rows[1].s == NestedCount(2)
+    @test rows[2].s == NestedText("abc")
 end

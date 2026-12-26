@@ -1166,13 +1166,18 @@ end
     end
 end
 
-# Keep normal `make` dispatch at the public boundary so exact custom methods
-# and `@choosetype` methods win after each nullable member is removed. Only
-# wrap Union targets in `Val{T}`. Re-entering `_make_union` with a UnionAll
-# such as `Dict` can widen `Val{Dict}` to bare `Val` during inference.
+# A field tag or @choosetype can select several possible types. Specialize on
+# each chosen type before re-entering four-argument make so inference doesn't
+# widen the recursive call to include unrelated constructors.
+@inline _make_chosen(style, ::Type{T}, source, tags) where {T} =
+    make(style, T, source, tags)
+
+# Re-enter public make after peeling each nullable member so custom methods
+# can handle the remaining type. Only unions need a Val. Wrapping a target
+# like Dict after peeling Nothing can widen Val{Dict} to bare Val.
 function make(style::StructStyle, ::Type{T}, source, tags) where {T}
     if haskey(tags, :choosetype)
-        return make(style, tags.choosetype(source), source, _delete(tags, :choosetype))
+        return _make_chosen(style, tags.choosetype(source), source, _delete(tags, :choosetype))
     end
     if T !== Any && _isuniontype(T)
         return _make_union(style, Val{T}(), source, tags)
@@ -1597,17 +1602,16 @@ end
     return ex
 end
 
-# On Julia 1.11 and later, a struct's fields and sink reach `make` and `applyeach`
-# through the wrapper method for its height: its depth of struct nesting, counting
-# itself, capped at `_MAXHEIGHT`. Below the cap a nested struct has a smaller height
-# than its holder, so these calls never repeat a caller and callee method pair on
-# one inference stack. Inference could take such a repeat for unbounded recursion,
-# widen the nested field types and cache no frame in between, and then each
-# enclosing level would infer everything below it again, once per call path.
-# Self-referential types, the structs that hold them, and nesting deeper than the
-# cap share the top method, so that widening can come back there. Julia 1.10 stays
-# linear without the wrappers, which would slow its self-referential types, so it
-# calls `make` and `applyeach` directly.
+# On Julia 1.11 and later, use distinct wrapper methods for different levels
+# of struct nesting. Otherwise inference can mistake a repeated caller and
+# callee pair for unbounded recursion, widen the field types and infer the
+# same nested calls repeatedly. Julia 1.10 calls make and applyeach directly
+# because the wrappers can slow down self-referential types there.
+#
+# The declared field types determine the height, capped for recursive and
+# deeply nested types. A choosetype field tag can select a type of unknown
+# height, so _sinkheight uses the top wrapper for that struct only. Its
+# enclosing structs still use the heights of their declared fields.
 const _MAXHEIGHT = 32
 
 function _structheight(@nospecialize(T), path::Vector{Any}, memo::IdDict{Any,Int})
@@ -1851,10 +1855,10 @@ include("selectors.jl")
     StructUtils.@choosetype T func
     StructUtils.@choosetype style T func
 
-Convenience macro for defining a `StructUtils.make!` overload for an abstract type `T` where
+Convenience macro for defining `StructUtils.make` overloads for an abstract type `T` where
 `func` is a function that "chooses" a concrete type `S` at runtime. `func` can be one of two forms:
   * `source -> S`
-  * `(source, tags) -> S)`
+  * `(source, tags) -> S`
 
 That is, it either takes just the `source` object that is passed to `make` and must choose a concrete
 type `S`, or it can take both the `source` and a set of fieldtags that may be present for the field
@@ -1890,7 +1894,7 @@ macro choosetype(T, ex)
     esc(quote
         function StructUtils.make(st::StructUtils.StructStyle, ::Type{$T}, source, tags)
             func = $(ex)
-            StructUtils.make(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
+            StructUtils._make_chosen(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
         end
         function StructUtils.make(st::StructUtils.StructStyle, ::Type{$T}, source)
             func = $(ex)
@@ -1903,7 +1907,7 @@ macro choosetype(style, T, ex)
     esc(quote
         function StructUtils.make(st::$(style), ::Type{$T}, source, tags)
             func = $(ex)
-            StructUtils.make(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
+            StructUtils._make_chosen(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
         end
         function StructUtils.make(st::$(style), ::Type{$T}, source)
             func = $(ex)
