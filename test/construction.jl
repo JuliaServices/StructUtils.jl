@@ -137,6 +137,18 @@ let fields = join(("g$i::Int" for i in 1:64), "\n")
     eval(Meta.parse("struct Wide64\n$fields\nend"))
 end
 
+struct OrderedStyle <: StructUtils.StructStyle end
+struct OrderedKey
+    name::String
+    scanned::Base.RefValue{Bool}
+end
+StructUtils.orderedfields(::OrderedStyle) = true
+StructUtils.orderedfieldmatch(k::OrderedKey, name::String) = k.name == name
+function StructUtils.keyeq(k::OrderedKey, name::String)
+    k.scanned[] = true
+    return k.name == name
+end
+
 @testset "struct construction regressions" begin
     @testset "field name tuples" begin
         for names in ((), (:α, Symbol("first name"), :end), ntuple(i -> Symbol(:item, i), 64))
@@ -257,5 +269,13 @@ end
         w2 = StructUtils.make(Wide64, shuffled)
         @test all(getfield(w2, i) == i for i in 1:64)
         @test w2 == w
+
+        # An ordered reader indexes the name tuple until a key is out of order.
+        scanned = Ref(false)
+        keys = [OrderedKey(k, scanned) => v for (k, v) in ordered]
+        @test StructUtils.make(Wide64, keys, OrderedStyle()) == w
+        @test !scanned[]
+        @test StructUtils.make(Wide64, reverse(keys), OrderedStyle()) == w
+        @test scanned[]
     end
 end

@@ -177,7 +177,7 @@ function _fieldtag(st::StructStyle, ft, field)
     return ftk === nothing ? fft : get(fft, ftk, fft)
 end
 
-@generated function _fieldtagtuple(st::StructStyle, ::Type{T}, fsyms) where {T}
+@generated function _fieldtagtuple(st::StructStyle, ::Type{T}) where {T}
     t = Expr(:tuple)
     for i = 1:fieldcount(T)
         push!(t.args, :(_fieldtag(st, ft, $(QuoteNode(fieldname(T, i))))))
@@ -186,14 +186,14 @@ end
         Base.@_inline_meta
         ft = fieldtags(st, T)
         if isempty(ft)
-            return _fieldtagtuple_public(st, T, fsyms)
+            return _fieldtagtuple_public(st, T)
         else
             return $t
         end
     end
 end
 
-@generated function _fieldtagtuple_public(st::StructStyle, ::Type{T}, fsyms) where {T}
+@generated function _fieldtagtuple_public(st::StructStyle, ::Type{T}) where {T}
     t = Expr(:tuple)
     for i = 1:fieldcount(T)
         push!(t.args, :(fieldtags(st, T, $(QuoteNode(fieldname(T, i))))))
@@ -1463,9 +1463,9 @@ end
 # Quoting the whole tuple lets callers index a literal without first storing
 # every field name in a temporary tuple on the stack.
 @generated function fieldnamestrings(::Type{T}) where {T}
-    names = String[]
-    for i in 1:fieldcount(T)
-        push!(names, String(fieldname(T, i)))
+    names = Vector{String}(undef, fieldcount(T))
+    for i in eachindex(names)
+        names[i] = String(fieldname(T, i))
     end
     return QuoteNode(Tuple(names))
 end
@@ -1724,7 +1724,7 @@ end
 # use an allocation-free NoCursor; source integrations can provide private cursor
 # storage for owned key types.
 @inline function fieldsink(style::StructStyle, ::Type{T}, vals) where {T}
-    metadata = fieldmetadata(_fieldtagtuple(style, T, fieldnamesymbols(T)))
+    metadata = fieldmetadata(_fieldtagtuple(style, T))
     return FieldSink{T}(vals, style, metadata, fieldcursor(style, metadata))
 end
 
