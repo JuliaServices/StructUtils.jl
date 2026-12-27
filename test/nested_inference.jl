@@ -46,8 +46,8 @@ struct Nested4; x::Vector{Nested3}; m::Dict{String,Int}; end
     @test x.m == Dict("a" => 1) && length(x.x) == 1 && isempty(x.x[1].x)
     # On Julia 1.11 and later, a widened call (a bounded `Type{<:X}` target, or a `FieldSink`
     # without its struct type) makes the first `make` of a nested target exponential in its
-    # depth. On 1.10 StructUtils calls `make` and `applyeach` directly (see `_MAXHEIGHT`) and
-    # compile time stays linear, so there the test checks only the result.
+    # depth. Julia 1.10 uses direct calls for these fields (see `_MAXHEIGHT`), so there
+    # the test checks only the result.
     if VERSION >= v"1.11"
         makes = sinks = 0
         widened = Any[]

@@ -1605,8 +1605,9 @@ end
 # On Julia 1.11 and later, use distinct wrapper methods for different levels
 # of struct nesting. Otherwise inference can mistake a repeated caller and
 # callee pair for unbounded recursion, widen the field types and infer the
-# same nested calls repeatedly. Julia 1.10 calls make and applyeach directly
-# because the wrappers can slow down self-referential types there.
+# same nested calls repeatedly. Julia 1.10 calls applyeach directly and
+# wraps only fields with a choosetype tag. Wrapping ordinary fields there
+# can increase allocations for self-referential types.
 #
 # The declared field types determine the height, capped for recursive and
 # deeply nested types. A choosetype field tag can select a type of unknown
@@ -1682,7 +1683,12 @@ function _fieldmake(j::Int, @nospecialize(ft))
     @static if VERSION >= v"1.11"
         return :(_fieldcall(_sinkheight(T, f.metadata), f.style, $ft, v, sinktag(f.metadata, $j)))
     else
-        return :(make(f.style, $ft, v, sinktag(f.metadata, $j)))
+        # Separate the call with a chooser from calls made while building
+        # the chosen type, so inference keeps the untagged calls distinct.
+        return :(let tags = sinktag(f.metadata, $j)
+            haskey(tags, :choosetype) ? _fieldcall(Val(_MAXHEIGHT), f.style, $ft, v, tags) :
+                                        make(f.style, $ft, v, tags)
+        end)
     end
 end
 
