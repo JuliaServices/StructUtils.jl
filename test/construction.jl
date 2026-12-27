@@ -113,6 +113,9 @@ end
 struct CustomOptionalHolder
     value::CustomOptional
 end
+struct MissingOptionalHolder
+    value::Union{Missing,CustomOptional}
+end
 
 struct WildcardKey end
 StructUtils.keyeq(::WildcardKey, ::String) = true
@@ -209,6 +212,8 @@ end
             CustomOptionalHolder(CustomOptionalValue(3))
         @test StructUtils.make(CustomOptionalHolder, (value=nothing,)) ==
             CustomOptionalHolder(nothing)
+        @test StructUtils.make(MissingOptionalHolder, (value=(x=2,),)) ==
+            MissingOptionalHolder(CustomOptionalValue(3))
     end
 
     @testset "custom key precedence" begin
