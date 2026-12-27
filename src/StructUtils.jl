@@ -1166,42 +1166,48 @@ end
     end
 end
 
-# Keep normal `make` dispatch at the public boundary so exact custom methods
-# and `@choosetype` methods win first. The concrete `Val{T}` token then gives
-# the default implementation a specialized signature even when `T` is a
-# Union, which avoids duplicating Union behavior in generated field code.
-function make(style::StructStyle, ::Type{T}, source, tags) where {T}
-    return _make(style, Val{T}(), source, tags)
-end
+# A field tag or @choosetype can select several possible types. Specialize on
+# each chosen type before re-entering four-argument make so inference doesn't
+# widen the recursive call to include unrelated constructors.
+@inline _make_chosen(style, ::Type{T}, source, tags) where {T} =
+    make(style, T, source, tags)
 
-function _make(style::StructStyle, ::Val{T}, source, tags) where {T}
+# Re-enter public make after peeling each nullable member so custom methods
+# can handle the remaining type. Only unions need a Val. Wrapping a target
+# like Dict after peeling Nothing can widen Val{Dict} to bare Val.
+function make(style::StructStyle, ::Type{T}, source, tags) where {T}
     if haskey(tags, :choosetype)
-        return make(style, tags.choosetype(source), source, _delete(tags, :choosetype))
+        return _make_chosen(style, tags.choosetype(source), source, _delete(tags, :choosetype))
     end
-    if T !== Any
-        if _isuniontype(T)
-            selected = _specialuniontype(style, T, source)
-            selected === nothing || return make(style, selected, source, tags)
-        end
-        if T >: Missing && T !== Missing
-            if nulllike(style, source)
-                return make(style, Missing, source, tags)
-            else
-                return make(style, nonmissingtype(T), source, tags)
-            end
-        elseif T >: Nothing && T !== Nothing
-            if nulllike(style, source)
-                return make(style, Nothing, source, tags)
-            else
-                return make(style, Base.nonnothingtype(T), source, tags)
-            end
-        end
-        if _isuniontype(T)
-            selected = _uniontype(style, T, source)
-            selected === nothing || return make(style, selected, source, tags)
-        end
+    if T !== Any && _isuniontype(T)
+        return _make_union(style, Val{T}(), source, tags)
     end
     # a `lift` tag decides the value for any field type, structural ones included
+    if !haskey(tags, :lift) && (T <: Tuple || dictlike(style, T) || arraylike(style, T) || noarg(style, T) || structlike(style, T))
+        return make(style, T, source)
+    else
+        return lift(style, T, source, tags)
+    end
+end
+
+function _make_union(style::StructStyle, ::Val{T}, source, tags) where {T}
+    selected = _specialuniontype(style, T, source)
+    selected === nothing || return make(style, selected, source, tags)
+    if T >: Missing && T !== Missing
+        if nulllike(style, source)
+            return make(style, Missing, source, tags)
+        else
+            return make(style, nonmissingtype(T), source, tags)
+        end
+    elseif T >: Nothing && T !== Nothing
+        if nulllike(style, source)
+            return make(style, Nothing, source, tags)
+        else
+            return make(style, Base.nonnothingtype(T), source, tags)
+        end
+    end
+    selected = _uniontype(style, T, source)
+    selected === nothing || return make(style, selected, source, tags)
     if !haskey(tags, :lift) && (T <: Tuple || dictlike(style, T) || arraylike(style, T) || noarg(style, T) || structlike(style, T))
         return make(style, T, source)
     else
@@ -1595,17 +1601,17 @@ end
     return ex
 end
 
-# On Julia 1.11 and later, a struct's fields and sink reach `make` and `applyeach`
-# through the wrapper method for its height: its depth of struct nesting, counting
-# itself, capped at `_MAXHEIGHT`. Below the cap a nested struct has a smaller height
-# than its holder, so these calls never repeat a caller and callee method pair on
-# one inference stack. Inference could take such a repeat for unbounded recursion,
-# widen the nested field types and cache no frame in between, and then each
-# enclosing level would infer everything below it again, once per call path.
-# Self-referential types, the structs that hold them, and nesting deeper than the
-# cap share the top method, so that widening can come back there. Julia 1.10 stays
-# linear without the wrappers, which would slow its self-referential types, so it
-# calls `make` and `applyeach` directly.
+# On Julia 1.11 and later, use distinct wrapper methods for different levels
+# of struct nesting. Otherwise inference can mistake a repeated caller and
+# callee pair for unbounded recursion, widen the field types and infer the
+# same nested calls repeatedly. Julia 1.10 calls applyeach directly and
+# wraps only fields with a choosetype tag. Wrapping ordinary fields there
+# can increase allocations for self-referential types.
+#
+# The declared field types determine the height, capped for recursive and
+# deeply nested types. A choosetype field tag can select a type of unknown
+# height, so _sinkheight uses the top wrapper for that struct only. Its
+# enclosing structs still use the heights of their declared fields.
 const _MAXHEIGHT = 32
 
 function _structheight(@nospecialize(T), path::Vector{Any}, memo::IdDict{Any,Int})
@@ -1632,6 +1638,10 @@ function _structheight(@nospecialize(T), path::Vector{Any}, memo::IdDict{Any,Int
                 h = max(h, _structheight(fieldtype(T, i), path, memo))
             end
             h += 1
+        elseif isabstracttype(T) && T !== Any && !(T <: Number || T <: AbstractString || T <: AbstractChar || T <: AbstractPattern || T <: Dates.TimeType)
+            # Reserve height 1 for a concrete leaf selected by @choosetype
+            # without collapsing all enclosing structs onto the same wrapper.
+            h = max(h, 1)
         end
     end
     pop!(path)
@@ -1644,19 +1654,40 @@ _structheight(@nospecialize(T)) = _structheight(T, Any[], IdDict{Any,Int}())
 
 @generated _heightval(::Type{T}) where {T} = Val(_structheight(T))
 
+@inline _haschoosetype(::NoFieldMetadata) = false
+@generated function _haschoosetype(::FieldMetadata{FT}) where {FT}
+    if FT isa DataType && FT <: Tuple
+        for t in FT.parameters
+            if t isa DataType && t <: NamedTuple && :choosetype in t.parameters[1]
+                return true
+            end
+        end
+    end
+    return false
+end
+
+@inline _sinkheight(::Type{T}, metadata) where {T} =
+    _haschoosetype(metadata) ? Val(_MAXHEIGHT) : _heightval(T)
+
 for h = 0:_MAXHEIGHT
+    @eval @inline _fieldcall(::Val{$h}, style, ::Type{T}, v, tags::@NamedTuple{}) where {T} = make(style, T, v, tags)
     @eval @inline _fieldcall(::Val{$h}, style, ::Type{T}, v, tags) where {T} = make(style, T, v, tags)
     @eval @inline _sinkcall(::Val{$h}, style, sink, source) = applyeach(style, sink, source)
 end
 
 # Splice each field type as a literal. Normal `make` dispatch remains visible,
-# including exact custom methods; its default path uses `_make`'s concrete
+# including exact custom methods; its default path uses `_make_union`'s concrete
 # `Val{T}` token for Union targets.
 function _fieldmake(j::Int, @nospecialize(ft))
     @static if VERSION >= v"1.11"
-        return :(_fieldcall(_heightval(T), f.style, $ft, v, sinktag(f.metadata, $j)))
+        return :(_fieldcall(_sinkheight(T, f.metadata), f.style, $ft, v, sinktag(f.metadata, $j)))
     else
-        return :(make(f.style, $ft, v, sinktag(f.metadata, $j)))
+        # Separate the call with a chooser from calls made while building
+        # the chosen type, so inference keeps the untagged calls distinct.
+        return :(let tags = sinktag(f.metadata, $j)
+            haskey(tags, :choosetype) ? _fieldcall(Val(_MAXHEIGHT), f.style, $ft, v, tags) :
+                                        make(f.style, $ft, v, tags)
+        end)
     end
 end
 
@@ -1704,7 +1735,7 @@ end
 function fillfields!(style::StructStyle, ::Type{T}, vals, source) where {T}
     sink = fieldsink(style, T, vals)
     @static if VERSION >= v"1.11"
-        return _sinkcall(_heightval(T), style, sink, source)
+        return _sinkcall(_sinkheight(T, sink.metadata), style, sink, source)
     else
         return applyeach(style, sink, source)
     end
@@ -1749,7 +1780,7 @@ function makestruct(style, ::Type{T}, source) where {T}
     vals = fieldvalues(T)
     sink = fieldsink(style, T, vals)
     @static if VERSION >= v"1.11"
-        st = _sinkcall(_heightval(T), style, sink, source)
+        st = _sinkcall(_sinkheight(T, sink.metadata), style, sink, source)
     else
         st = applyeach(style, sink, source)
     end
@@ -1829,10 +1860,10 @@ include("selectors.jl")
     StructUtils.@choosetype T func
     StructUtils.@choosetype style T func
 
-Convenience macro for defining a `StructUtils.make!` overload for an abstract type `T` where
+Convenience macro for defining `StructUtils.make` overloads for an abstract type `T` where
 `func` is a function that "chooses" a concrete type `S` at runtime. `func` can be one of two forms:
   * `source -> S`
-  * `(source, tags) -> S)`
+  * `(source, tags) -> S`
 
 That is, it either takes just the `source` object that is passed to `make` and must choose a concrete
 type `S`, or it can take both the `source` and a set of fieldtags that may be present for the field
@@ -1868,7 +1899,7 @@ macro choosetype(T, ex)
     esc(quote
         function StructUtils.make(st::StructUtils.StructStyle, ::Type{$T}, source, tags)
             func = $(ex)
-            StructUtils.make(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
+            StructUtils._make_chosen(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
         end
         function StructUtils.make(st::StructUtils.StructStyle, ::Type{$T}, source)
             func = $(ex)
@@ -1881,7 +1912,7 @@ macro choosetype(style, T, ex)
     esc(quote
         function StructUtils.make(st::$(style), ::Type{$T}, source, tags)
             func = $(ex)
-            StructUtils.make(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
+            StructUtils._make_chosen(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
         end
         function StructUtils.make(st::$(style), ::Type{$T}, source)
             func = $(ex)
