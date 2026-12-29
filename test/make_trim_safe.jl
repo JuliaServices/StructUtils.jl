@@ -131,6 +131,7 @@ function _assert_trim_public_traits()::Nothing
     StructUtils.fielddefaults(TrimStyle(), TrimSimpleDefaults).b == "ok" || error("fielddefaults")
     StructUtils.fieldtags(TrimStyle(), TrimTagged, :id).name == "identifier" || error("fieldtags")
     StructUtils.discover_dims(StructUtils.DefaultStyle(), [1, 2, 3], 1) == (3,) || error("discover_dims")
+    StructUtils.discover_dims(StructUtils.DefaultStyle(), [[1, 2], [3, 4]], 2) == (2, 2) || error("matrix dimensions")
     return nothing
 end
 
