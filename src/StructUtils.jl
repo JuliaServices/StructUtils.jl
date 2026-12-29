@@ -530,8 +530,18 @@ lift(::Type{Dates.Time}, x::AbstractString) = _lifttime(String(x))
 # accept exactly the grammar the default formats do — variable-width numeric
 # fields, an optional year sign, progressively optional smaller fields, and a
 # fraction — and construct through the validating constructors. A `DateTime`
-# fraction has at most three digits. A `Time` fraction has the running Dates'
-# precision, and more digits only if they are zeros.
+# fraction has millisecond precision. Follow the running Dates for trailing
+# zeros and for the precision of a `Time` fraction.
+
+# JuliaLang/julia@a1f31d9 allows extra zeros after the milliseconds in
+# DateTime(str). Probe the constructor itself, since tryparse differed earlier.
+const _DATETIME_TRAILING_ZEROS = try
+    Dates.DateTime("2000-01-01T00:00:00.1230")
+    true
+catch err
+    err isa ArgumentError || rethrow()
+    false
+end
 
 # Julia 1.14 parses a `Time` fraction to the nanosecond (Dates' `n` format code);
 # earlier versions stop at the millisecond. Follow the running Dates.
@@ -666,7 +676,7 @@ function _liftdatetime(s::String)
                         (60 * hours + minutes)
         body = String(view(codeunits(s), 1:(n - 6)))
     end
-    y, m, d, h, mi, sec, ms = _isoparse(body, true, true)
+    y, m, d, h, mi, sec, ms = _isoparse(body, true, true, 3, _DATETIME_TRAILING_ZEROS)
     value = Dates.DateTime(y, m, d, h, mi, sec, ms)
     return offsetminutes == 0 ? value : value + Dates.Minute(offsetminutes)
 end
