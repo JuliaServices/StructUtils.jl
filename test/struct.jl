@@ -191,6 +191,11 @@ struct ThreeDates
     time::Time
 end
 
+# A date field whose wire form follows a format.
+@tags struct FormattedDate
+    d::Date &(dateformat="yyyy/mm/dd",)
+end
+
 struct M
     id::Int
     value::Union{Nothing,K}
@@ -348,6 +353,11 @@ struct CentiHolder
 end
 Base.:(==)(a::CentiHolder, b::CentiHolder) = a.x == b.x
 
+# A field renamed with a Symbol.
+@tags struct SymbolNamed
+    a::Int = 0 &(name=:A,)
+end
+
 # Absent keys for fields whose type admits `missing` or `nothing`.
 struct AbsentMissing
     a::Int
@@ -357,6 +367,23 @@ struct AbsentNothing
     a::Int
     b::Union{Nothing,String}
 end
+
+# Defaults whose literal type differs from the field type.
+@defaults struct ConvertedDefaults
+    a::Int
+    b::Float64 = 1
+    c::Vector{Float64} = [1, 2]
+    d::Union{Nothing,Float64} = 3
+end
+@kwarg struct ConvertedParamDefault{T}
+    a::T = 1
+end
+@kwarg mutable struct ConvertedMutableDefault
+    a::Float64 = 1
+end
+# A style that declares a default for one field of a NamedTuple target.
+struct NamedTupleDefaultStyle <: StructUtils.StructStyle end
+StructUtils.fielddefaults(::NamedTupleDefaultStyle, ::Type{NamedTuple{(:a, :b),Tuple{Int,Int}}}) = (b=2,)
 
 # A style-first `applyeach` overload, as a package defines for its own types.
 struct PinStyle <: StructUtils.StructStyle end
@@ -369,6 +396,22 @@ StructUtils.applyeach(::PinStyle, f, p::Pinned) = f("x", p.x)
 struct StringKeyStyle <: StructUtils.StructStyle end
 StructUtils.lowerkey(::StringKeyStyle, x) = string(x)
 
+# A style whose keys are strings and that takes struct field names from `lowerfieldname`.
+struct FieldNameStyle <: StructUtils.StructStyle end
+StructUtils.lowerkey(::FieldNameStyle, s::Symbol) = String(s)
+StructUtils.lowerfieldname(::FieldNameStyle, ::Symbol, str::String) = str
+@tags struct NamedFields
+    a::Int
+    b::Int &(name="B",)
+    c::Int
+    d::Int
+end
+# Uses each key, so a key made per call cannot be optimized away.
+mutable struct KeyBytes
+    n::Int
+end
+(c::KeyBytes)(k, v) = (c.n += sizeof(k); nothing)
+
 # A field wider than inference splits (four members) and a same-shaped array element type.
 struct WideUnion
     v::Union{Nothing,Int,String,Float64,Bool}
@@ -378,3 +421,65 @@ struct CallableCollector
     values::Vector{Any}
 end
 (c::CallableCollector)(k, v) = (push!(c.values, k => v); nothing)
+
+struct ZeroDimHolder
+    a::Array{Int,0}
+end
+
+@enum UnionColor union_red union_green
+struct NumberOrString
+    x::Union{Float64,String}
+end
+struct MaybeNumberOrString
+    x::Union{Nothing,Float64,String}
+end
+struct IntOrSymbol
+    x::Union{Int,Symbol}
+end
+struct NarrowNumbers
+    x::Union{Int32,Float32,String}
+end
+struct IntOrColor
+    x::Union{Int,UnionColor,Date}
+end
+
+# A default computed from another field's value.
+@kwarg struct DependentDefault
+    a::Int
+    b::Int = a + 1
+end
+# Fields left undefined, one with a declared default and one without.
+mutable struct UndefWithDefault
+    a::Int
+    b::String
+    c::String
+    UndefWithDefault() = new()
+end
+StructUtils.fielddefaults(::StructUtils.StructStyle, ::Type{UndefWithDefault}) = (b="dflt",)
+
+# Values a `Memory{Any}` boxes (numbers outside Julia's small-integer box cache,
+# floats, dates, an isbits union): one such field, and eight.
+struct OneBoxable
+    a::Union{Nothing,Int}
+end
+struct EightBoxable
+    a::Union{Nothing,Int}
+    b::Int
+    c::Float64
+    d::Date
+    e::DateTime
+    f::Int32
+    g::Float32
+    h::UInt64
+end
+# The most fields one typed storage holds, and one more.
+@eval struct Fields64
+    $([:($(Symbol(:f, i))::Int) for i = 1:64]...)
+end
+@eval @defaults struct Fields65
+    $([:($(Symbol(:f, i))::Int = -$i) for i = 1:65]...)
+end
+# A `lift` tag whose result is not the field type.
+@tags struct WrongLift
+    x::Float64 &(lift = s -> parse(Int, s),)
+end

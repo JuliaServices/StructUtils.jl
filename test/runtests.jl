@@ -81,6 +81,7 @@ include(joinpath(dirname(pathof(StructUtils)), "../test/selectors.jl"))
 include(joinpath(dirname(pathof(StructUtils)), "../test/construction.jl"))
 include(joinpath(dirname(pathof(StructUtils)), "../test/ignore_inbound.jl"))
 include(joinpath(dirname(pathof(StructUtils)), "../test/iso_lift.jl"))
+include(joinpath(dirname(pathof(StructUtils)), "../test/nested_inference.jl"))
 
 @testset "StructUtils" begin
 
@@ -272,6 +273,15 @@ x = StructUtils.make(H, (id=0, name="", properties=Dict("a" => 1), addresses=["a
 
 println("I")
 @test StructUtils.make(I, (id=2, name="Aubrey", fruit=apple)) == I(2, "Aubrey", apple)
+@test StructUtils.make(I, (id=2, name="Aubrey", fruit="banana")) == I(2, "Aubrey", banana)
+@test StructUtils.lift(Fruit, SubString("xapplex", 2, 6)) == apple
+@test_throws ArgumentError StructUtils.lift(Fruit, "appl")
+@test_throws ArgumentError StructUtils.lift(Fruit, "apples")
+@test_throws ArgumentError StructUtils.lift(Fruit, "apple\0")
+# an unknown name is rejected without creating a Symbol (Symbols are never freed)
+unknown_fruit = "Z" * uppercase(string(rand(UInt128); base=36))
+@test_throws ArgumentError StructUtils.make(I, (id=2, name="Aubrey", fruit=unknown_fruit))
+@test ccall(:jl_symbol_lookup, Ptr{Cvoid}, (Cstring,), unknown_fruit) == C_NULL
 
 println("Vehicle")
 StructUtils.@choosetype Vehicle x -> x["type"] == "car" ? Car : x["type"] == "truck" ? Truck : throw(ArgumentError("Unknown vehicle type: $(x["type"])"))
@@ -386,6 +396,12 @@ end
     # Test that make works with Pair as source
     @test StructUtils.make(Dict{Symbol, Int}, :a => 1) == Dict(:a => 1)
     @test StructUtils.make(NamedTuple{(:a,), Tuple{Int}}, :a => 42) == (a=42,)
+end
+
+@testset "multidimensional make from an empty array" begin
+    @test size(StructUtils.make(Matrix{Int}, Any[])) == (0, 0)
+    @test size(StructUtils.make(Array{Float64,3}, Any[])) == (0, 0, 0)
+    @test size(StructUtils.make(Matrix{Int}, Any[Any[]])) == (0, 1)
 end
 
 @testset "multidimensional make" begin
@@ -606,6 +622,12 @@ end
     @test x[2].val == [2.0, 3.0]
 end
 
+@testset "dateformat tags parse strings and keep date values" begin
+    @test StructUtils.make(FormattedDate, Dict("d" => "2000/01/02")) == FormattedDate(Date(2000, 1, 2))
+    @test StructUtils.make(FormattedDate, (d=Date(2000, 1, 2),)) == FormattedDate(Date(2000, 1, 2))
+    @test StructUtils.make(Dict{String,Any}, FormattedDate(Date(2000, 1, 2))) == Dict("d" => "2000/01/02")
+end
+
 @testset "BigInt/BigFloat structlike" begin
     # BigInt and BigFloat are mutable structs in Julia, but should be treated
     # as non-struct types for serialization purposes (JuliaIO/JSON.jl#424)
@@ -613,6 +635,28 @@ end
     @test StructUtils.structlike(BigFloat) == false
     @test StructUtils.structlike(StructUtils.DefaultStyle(), BigInt) == false
     @test StructUtils.structlike(StructUtils.DefaultStyle(), BigFloat) == false
+end
+
+@testset "0-dimensional arrays lift from a scalar" begin
+    @test StructUtils.make(Array{Int,0}, 1)[] == 1
+    @test StructUtils.make(Array{Float64,0}, 1)[] === 1.0
+    @test StructUtils.make(ZeroDimHolder, (a=2,)).a[] == 2
+end
+
+@testset "Union{scalar, scalar} picks the member a scalar lifts into" begin
+    @test StructUtils.make(NumberOrString, (x=1,)).x === 1.0
+    @test StructUtils.make(NumberOrString, (x=1.5,)).x === 1.5
+    @test StructUtils.make(NumberOrString, (x="a",)).x == "a"
+    @test StructUtils.make(MaybeNumberOrString, (x=2,)).x === 2.0
+    @test StructUtils.make(MaybeNumberOrString, (x=nothing,)).x === nothing
+    @test StructUtils.make(IntOrSymbol, (x="a",)).x === :a
+    @test StructUtils.make(IntOrSymbol, (x=1.0,)).x === 1
+    @test_throws InexactError StructUtils.make(IntOrSymbol, (x=1.5,))
+    @test StructUtils.make(NarrowNumbers, (x=1,)).x === Int32(1)
+    @test StructUtils.make(NarrowNumbers, (x=1.5,)).x === 1.5f0
+    # two members other than numbers: a string matches neither
+    @test_throws MethodError StructUtils.make(IntOrColor, (x="union_green",))
+    @test StructUtils.make(IntOrColor, (x=3,)).x === 3
 end
 
 @testset "Number subtypes are atoms" begin
@@ -636,6 +680,15 @@ end
     @test StructUtils.structlike(Rational{Int}) == true
     @test StructUtils.make(Complex{Float64}, (re=1.0, im=2.0)) == 1.0 + 2.0im
     @test StructUtils.make(Rational{Int}, (num=3, den=4)) == 3//4
+end
+
+@testset "string keys match a Symbol name without making a Symbol" begin
+    @test StructUtils.make(SymbolNamed, Dict("A" => 1)) == SymbolNamed(1)
+    @test StructUtils.make(SymbolNamed, Dict(SubString("xA", 2) => 1)) == SymbolNamed(1)
+    # an unknown key is compared without creating a Symbol (Symbols are never freed)
+    unknown_key = "Z" * uppercase(string(rand(UInt128); base=36))
+    @test StructUtils.make(SymbolNamed, Dict(unknown_key => 1)) == SymbolNamed(0)
+    @test ccall(:jl_symbol_lookup, Ptr{Cvoid}, (Cstring,), unknown_key) == C_NULL
 end
 
 @testset "keyeq with Tuple" begin
@@ -742,6 +795,39 @@ end
     @test_throws ArgumentError StructUtils.make(Tuple{Int,String}, [1])
 end
 
+@testset "absent fields take their declared default, converted to the field type" begin
+    x = StructUtils.make(ConvertedDefaults, Dict("a" => 1))
+    @test x.b === 1.0
+    @test x.c isa Vector{Float64} && x.c == [1.0, 2.0]
+    @test x.d === 3.0
+    @test StructUtils.make(ConvertedParamDefault{Float64}, Dict()) == ConvertedParamDefault{Float64}(1.0)
+    m = ConvertedMutableDefault(a=5.0)
+    @test StructUtils.reset!(m).a === 1.0
+    NT = NamedTuple{(:a, :b),Tuple{Int,Int}}
+    @test StructUtils.make(NT, Dict("a" => 9), NamedTupleDefaultStyle()) == (a=9, b=2)
+    @test_throws ArgumentError StructUtils.make(NT, Dict("b" => 9), NamedTupleDefaultStyle())
+end
+
+makeone(src) = StructUtils.make(OneBoxable, src)
+makeeight(src) = StructUtils.make(EightBoxable, src)
+
+@testset "field values are held unboxed while a struct is made" begin
+    one = (a=654321,)
+    eight = (a=654321, b=123456, c=2.5, d=Date(2020, 1, 2), e=DateTime(2020, 1, 2, 3),
+        f=Int32(123456), g=1.5f0, h=UInt64(123456))
+    @test makeone(one) == OneBoxable(654321)
+    @test makeeight(eight) == EightBoxable(values(eight)...)
+    # eight fields cost at most the storage more than one field; a `Memory{Any}` boxed each value
+    @test @allocations(makeeight(eight)) <= @allocations(makeone(one)) + 1
+    @test StructUtils.make(EightBoxable, Dict("b" => 1, "c" => 2.0, "d" => Date(2020), "e" => DateTime(2020),
+        "f" => 3, "g" => 4.0, "h" => 5)) == EightBoxable(nothing, 1, 2.0, Date(2020), DateTime(2020), 3, 4.0f0, 5)
+    x = StructUtils.make(Fields64, Dict("f$i" => i for i = 1:64))
+    @test x isa Fields64 && all(i -> getfield(x, i) == i, 1:64)
+    y = StructUtils.make(Fields65, Dict("f$i" => i for i = 2:2:65))
+    @test y isa Fields65 && all(i -> getfield(y, i) == (iseven(i) ? i : -i), 1:65)
+    @test_throws TypeError StructUtils.make(WrongLift, Dict("x" => "1"))
+end
+
 @testset "applyeach lowers every key and index" begin
     keys(x) = (ks = Any[]; StructUtils.applyeach(StringKeyStyle(), (k, v) -> push!(ks, k), x); ks)
     @test keys([10, 20]) == ["1", "2"]
@@ -753,6 +839,33 @@ end
     @test keys(Vector{Any}(undef, 2)) == ["1", "2"]
     @test keys((a=1,)) == ["a"]
     @test keys(Dict(:a => 1)) == ["a"]
+end
+
+fieldkeys(st, x) = (ks = Any[]; StructUtils.applyeach(st, (k, v) -> push!(ks, k), x); ks)
+walkfields(c, x) = StructUtils.applyeach(FieldNameStyle(), c, x)
+
+@testset "lowerfieldname gives the keys of untagged struct fields" begin
+    x = NamedFields(1, 2, 3, 4)
+    @test fieldkeys(FieldNameStyle(), x) == ["a", "B", "c", "d"]
+    @test fieldkeys(StructUtils.DefaultStyle(), x) == [:a, "B", :c, :d]
+    @test fieldkeys(FieldNameStyle(), (10, 20)) == [1, 2]  # a Tuple's keys are its indices
+    @test fieldkeys(FieldNameStyle(), (a=1, b=2)) == ["a", "b"]
+    # the strings are made when `applyeach` compiles; `lowerkey` alone makes one per untagged
+    # field per call (three here). Julia 1.10 allocates once more in the full suite.
+    c = KeyBytes(0)
+    walkfields(c, x)
+    c.n = 0
+    @test @allocations(walkfields(c, x)) <= 1
+    @test c.n == 4  # one walk, four one-byte keys
+end
+
+@testset "applyeach reads defaults only for undefined fields" begin
+    pairs(x) = (ps = Pair{Symbol,Any}[]; StructUtils.applyeach((k, v) -> push!(ps, k => v), x); ps)
+    @test pairs(DependentDefault(a=1)) == [:a => 1, :b => 2]
+    @test StructUtils.make(Dict{String,Any}, DependentDefault(a=1)) == Dict("a" => 1, "b" => 2)
+    u = UndefWithDefault()
+    u.a = 1
+    @test pairs(u) == [:a => 1, :b => "dflt", :c => nothing]
 end
 
 @testset "union-typed fields and elements reach f one member at a time" begin
@@ -796,4 +909,20 @@ include(joinpath(dirname(pathof(StructUtils)), "../test/lazily_initialized_field
 include(joinpath(dirname(pathof(StructUtils)), "../test/dataframes.jl"))
 include(joinpath(dirname(pathof(StructUtils)), "../test/measurements.jl"))
 include(joinpath(dirname(pathof(StructUtils)), "../test/tables.jl"))
+include(joinpath(dirname(pathof(StructUtils)), "../test/dbinterface.jl"))
 include("trim_compile_tests.jl")
+
+@tags struct LiftedStructural
+    v::Vector{Int} &(lift=x -> [sum(x)],)
+    d::Dict{String,Int} &(lift=x -> Dict("n" => length(x)),)
+    t::Tuple{Int,Int} &(lift=x -> (x[2], x[1]),)
+    n::Int
+end
+
+@testset "lift tags apply to structural field types" begin
+    x = StructUtils.make(LiftedStructural, (v=[1, 2, 3], d=Dict("a" => 1, "b" => 2), t=(1, 2), n=4))
+    @test x.v == [6]
+    @test x.d == Dict("n" => 2)
+    @test x.t == (2, 1)
+    @test x.n == 4
+end

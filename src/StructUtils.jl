@@ -177,7 +177,7 @@ function _fieldtag(st::StructStyle, ft, field)
     return ftk === nothing ? fft : get(fft, ftk, fft)
 end
 
-@generated function _fieldtagtuple(st::StructStyle, ::Type{T}, fsyms) where {T}
+@generated function _fieldtagtuple(st::StructStyle, ::Type{T}) where {T}
     t = Expr(:tuple)
     for i = 1:fieldcount(T)
         push!(t.args, :(_fieldtag(st, ft, $(QuoteNode(fieldname(T, i))))))
@@ -186,14 +186,14 @@ end
         Base.@_inline_meta
         ft = fieldtags(st, T)
         if isempty(ft)
-            return _fieldtagtuple_public(st, T, fsyms)
+            return _fieldtagtuple_public(st, T)
         else
             return $t
         end
     end
 end
 
-@generated function _fieldtagtuple_public(st::StructStyle, ::Type{T}, fsyms) where {T}
+@generated function _fieldtagtuple_public(st::StructStyle, ::Type{T}) where {T}
     t = Expr(:tuple)
     for i = 1:fieldcount(T)
         push!(t.args, :(fieldtags(st, T, $(QuoteNode(fieldname(T, i))))))
@@ -427,6 +427,18 @@ lowerkey(::StructStyle, x) = lowerkey(x)
 lowerkey(x) = x
 
 """
+    StructUtils.lowerfieldname(style::StructStyle, name::Symbol, str::String)
+
+Return the key [`StructUtils.applyeach`](@ref) passes for the struct field `name` when
+the field has no `name` tag. This is an internal, experimental integration hook. `str` is
+`String(name)`, made once when `applyeach` is compiled for the struct type, so a style
+whose keys are strings can return it rather than make a new `String` for every field on
+every call. The default is `lowerkey(style, name)`; a method must return a key equal to
+what `lowerkey(style, name)` returns.
+"""
+lowerfieldname(st::StructStyle, name::Symbol, str::String) = lowerkey(st, name)
+
+"""
     StructUtils.lift(::Type{T}, x) -> T
     StructUtils.lift(::StructStyle, ::Type{T}, x) -> Tuple{T, Any}
 
@@ -434,7 +446,10 @@ Lifts a value `x` to a type `T`. This function is called by `StructUtils.make`
 to lift unit/atom values to the appropriate type. The default implementation is
 the identity function for most types, but it also includes special cases
 for `Symbol`, `Char`, `UUID`, `VersionNumber`, `MIME`, `Regex`, and `TimeType` types to be
-constructed from strings.
+constructed from strings. For a `Union` target that `x` is not an instance of, `x` is lifted
+into one member: for a number, the first numeric member (an integer type for an integer and a
+float type for a float, when there is one); for a string, `String`, or else the only member
+that is not a number, `Nothing`, or `Missing`.
 Allows transforming a "domain value" that may be some primitive representation
 into a more complex Julia type.
 
@@ -445,7 +460,34 @@ function lift end
 
 lift(::Type{Symbol}, x) = Symbol(x)
 lift(::Type{String}, x::Symbol) = String(x)
-lift(::Type{T}, x) where {T} = Base.issingletontype(T) ? T() : convert(T, x)
+function lift(::Type{T}, x) where {T}
+    # `convert` to a Union only accepts an instance of a member
+    if T isa Union && !(x isa T)
+        M = _scalarmember(T, typeof(x))
+        M === nothing || return lift(M, x)
+    end
+    return Base.issingletontype(T) ? T() : convert(T, x)
+end
+
+# The member of the Union `T` that a scalar of type `X` lifts into: for a number, the
+# first numeric member, preferring an integer type for an integer and a float type for
+# a float; for a string, `String`, or else the only member that is not a number or a
+# null. `nothing` when there is no such member.
+@generated function _scalarmember(::Type{T}, ::Type{X}) where {T,X}
+    members = Base.uniontypes(T)
+    if X <: Number
+        numbers = [M for M in members if M <: Number]
+        kind = X <: Integer ? Integer : X <: AbstractFloat ? AbstractFloat : Number
+        preferred = [M for M in numbers if M <: kind]
+        member = isempty(preferred) ? (isempty(numbers) ? nothing : first(numbers)) : first(preferred)
+    elseif X <: AbstractString
+        others = [M for M in members if !(M <: Number) && M !== Nothing && M !== Missing]
+        member = String in members ? String : length(others) == 1 ? only(others) : nothing
+    else
+        member = nothing
+    end
+    return member === nothing ? :(return nothing) : :(return $member)
+end
 lift(::Type{>:Missing}, ::Nothing) = missing
 lift(::Type{>:Nothing}, ::Nothing) = nothing
 lift(::Type{>:Union{Missing,Nothing}}, ::Nothing) = nothing
@@ -614,12 +656,25 @@ function _lifttime(s::String)
     return Dates.Time(h, mi, sec, ms, us, ns)
 end
 
-function lift(::Type{T}, x::AbstractString) where {T<:Enum}
-    sym = Symbol(x)
-    for (k, v) in Base.Enums.namemap(T)
-        v === sym && return T(k)
+# Compare a Symbol's name with a string without making a Symbol from the string:
+# Symbols are never freed, so interning parsed input would keep every distinct
+# value in memory for good.
+function symbolnameeq(sym::Symbol, x::AbstractString)
+    codeunit(x) === UInt8 || return symbolnameeq(sym, String(x))
+    p = Base.unsafe_convert(Ptr{UInt8}, sym)
+    n = ncodeunits(x)
+    for i in 1:n
+        b = unsafe_load(p, i)
+        (b == 0x00 || b != codeunit(x, i)) && return false
     end
-    throw(ArgumentError("invalid `$T` string value: \"$sym\""))
+    return unsafe_load(p, n + 1) == 0x00
+end
+
+function lift(::Type{T}, x::AbstractString) where {T<:Enum}
+    for (k, v) in Base.Enums.namemap(T)
+        symbolnameeq(v, x) && return T(k)
+    end
+    throw(ArgumentError("invalid `$T` string value: \"$x\""))
 end
 
 lift(st::StructStyle, ::Type{T}, x) where {T} = lift(T, x), defaultstate(st)
@@ -627,14 +682,15 @@ lift(st::StructStyle, ::Type{T}, x) where {T} = lift(T, x), defaultstate(st)
 # bit of an odd case, but support 0-dimensional array lifting from scalar value
 function lift(st::StructStyle, ::Type{A}, x) where {A<:AbstractArray{T,0}} where {T}
     m = A(undef)
-    m[1] = lift(st, T, x)
+    m[1], _ = lift(st, T, x)
     return m, defaultstate(st)
 end
 
 function lift(st::StructStyle, ::Type{T}, x, tags) where {T}
     if haskey(tags, :lift)
         return tags.lift(x), defaultstate(st)
-    elseif T <: Dates.TimeType && haskey(tags, :dateformat)
+    # a `dateformat` describes the text form, so a source that is already a date lifts as usual
+    elseif T <: Dates.TimeType && x isa AbstractString && haskey(tags, :dateformat)
         if tags.dateformat isa String
             return parse(T, x, Dates.DateFormat(tags.dateformat)), defaultstate(st)
         else
@@ -813,30 +869,33 @@ function applyeach(st::StructStyle, f, x::Union{AbstractSet,Base.Generator,Core.
 end
 
 # generic definition for Tuple, NamedTuple, structs
+# Defaults are read only for an undefined field: `fielddefaults(st, T)` cannot see the
+# struct's values, so a default computed from another field cannot be evaluated there.
 function applyeach(st::StructStyle, f, x::T) where {T}
     if @generated
         N = fieldcount(T)
-        ex = quote
-            defs = fielddefaults(st, T)
-        end
-        keyex = :(lowerkey(st, fname))
+        ex = Expr(:block)
         for i = 1:N
             fname = Meta.quot(fieldname(T, i))
+            # a Tuple's field names are its indices
+            namekey = fieldname(T, i) isa Symbol ?
+                :(lowerfieldname(st, $fname, $(String(fieldname(T, i))))) : :(lowerkey(st, $fname))
+            keyex = :(haskey(ftags, :name) ? lowerkey(st, ftags.name) : $namekey)
             FT = fieldtype(T, i)
             valex = FT isa Union ? :(_applysplit(f, $keyex, getfield(x, $i), $FT, st, ftags)) :
                                    :(f($keyex, lower(st, getfield(x, $i), ftags)))
             push!(ex.args, quote
                 ftags = fieldtags(st, T, $fname)
                 if !haskey(ftags, :ignore) || !ftags.ignore
-                    fname = get(ftags, :name, $fname)
                     ret = if isdefined(x, $i)
                         $valex
-                    elseif haskey(defs, $fname)
-                        # this branch should be really rare because we should
-                        # have applied a field default in the struct constructor
-                        f($keyex, lower(st, defs[$fname], ftags))
                     else
-                        f($keyex, lower(st, nothing, ftags))
+                        defs = fielddefaults(st, T)
+                        if haskey(defs, $fname)
+                            f($keyex, lower(st, defs[$fname], ftags))
+                        else
+                            f($keyex, lower(st, nothing, ftags))
+                        end
                     end
                     ret isa EarlyReturn && return ret
                 end
@@ -845,19 +904,21 @@ function applyeach(st::StructStyle, f, x::T) where {T}
         push!(ex.args, :(return defaultstate(st)))
         return ex
     else
-        defs = fielddefaults(st, T)
         for i = 1:fieldcount(T)
             fname = fieldname(T, i)
             ftags = fieldtags(st, T, fname)
             if !haskey(ftags, :ignore) || !ftags.ignore
-                fname = get(ftags, :name, fname)
-                key = lowerkey(st, fname)
+                key = haskey(ftags, :name) ? lowerkey(st, ftags.name) :
+                      fname isa Symbol ? lowerfieldname(st, fname, String(fname)) : lowerkey(st, fname)
                 ret = if isdefined(x, i)
                     f(key, lower(st, getfield(x, i), ftags))
-                elseif haskey(defs, fname)
-                    f(key, lower(st, defs[fname], ftags))
                 else
-                    f(key, lower(st, nothing, ftags))
+                    defs = fielddefaults(st, T)
+                    if haskey(defs, fname)
+                        f(key, lower(st, defs[fname], ftags))
+                    else
+                        f(key, lower(st, nothing, ftags))
+                    end
                 end
                 ret isa EarlyReturn && return ret
             end
@@ -874,26 +935,10 @@ function applyeach(st::StructStyle, f, x::AbstractDict)
     return defaultstate(st)
 end
 
-@static if VERSION < v"1.10"
-    function _isfieldatomic(t::Type, s::Int)
-        t = Base.unwrap_unionall(t)
-        # TODO: what to do for `Union`?
-        isa(t, DataType) || return false # uncertain
-        ismutabletype(t) || return false # immutable structs are never atomic
-        1 <= s <= length(t.name.names) || return false # OOB reads are not atomic (they always throw)
-        atomicfields = t.name.atomicfields
-        atomicfields === C_NULL && return false
-        s -= 1
-        return unsafe_load(Ptr{UInt32}(atomicfields), 1 + s ÷ 32) & (1 << (s % 32)) != 0
-    end
-else
-    const _isfieldatomic = Base.isfieldatomic
-end
-
-_setfield!(x, i, v) = setfield!(x, i, v, _isfieldatomic(typeof(x), i) ? :sequentially_consistent : :not_atomic)
+_setfield!(x, i, v) = setfield!(x, i, v, Base.isfieldatomic(typeof(x), i) ? :sequentially_consistent : :not_atomic)
 
 keyeq(a::Symbol, b::String) = a === Symbol(b)
-keyeq(a::String, b::Symbol) = Symbol(a) == b
+keyeq(a::AbstractString, b::Symbol) = symbolnameeq(b, a)
 keyeq(a, b::String) = string(a) == b
 keyeq(a::AbstractString, b::String) = String(a) == b
 keyeq(a, b::Tuple) = any(keyeq(a), b)
@@ -919,32 +964,20 @@ end
 # helper closure that computes the length of an applyeach source
 # note that it should be used sparingly/carefully since it consumes
 # the source object and we generally want to do a single pass
-if VERSION < v"1.10"
-    mutable struct LengthClosure
-        len::Int
-    end
-    (f::LengthClosure)(_, _) = f.len += 1
-    function applylength(x)
-        lc = LengthClosure(0)
+struct LengthClosure
+    len::Ptr{Int}
+end
+
+(f::LengthClosure)(_, _) = unsafe_store!(f.len, unsafe_load(f.len) + 1)
+
+function applylength(x)
+    ref = Ref(0)
+    GC.@preserve ref begin
+        lc = LengthClosure(Base.unsafe_convert(Ptr{Int}, ref))
         StructUtils.applyeach(lc, x)
-        return lc.len
+        return unsafe_load(lc.len)
     end
-else
-    struct LengthClosure
-        len::Ptr{Int}
-    end
-
-    (f::LengthClosure)(_, _) = unsafe_store!(f.len, unsafe_load(f.len) + 1)
-
-    function applylength(x)
-        ref = Ref(0)
-        GC.@preserve ref begin
-            lc = LengthClosure(Base.unsafe_convert(Ptr{Int}, ref))
-            StructUtils.applyeach(lc, x)
-            return unsafe_load(lc.len)
-        end
-    end
-end # VERSION < v"1.10"
+end
 
 # recursively build up multidimensional array dimensions
 # "[[1.0],[2.0]]" => (1, 2)
@@ -960,11 +993,11 @@ function discover_dims(style, x, ndims::Int)
         return (len,)
     end
 
-    ret = (
-        applyeach(x) do _, v
-            return arraylike(style, v) ? EarlyReturn(discover_dims(style, v, ndims - 1)) : EarlyReturn(())
-        end
-    )::EarlyReturn
+    ret = applyeach(x) do _, v
+        return arraylike(style, v) ? EarlyReturn(discover_dims(style, v, ndims - 1)) : EarlyReturn(())
+    end
+    # an empty array has no element to measure, so its inner dimensions are empty too
+    ret isa EarlyReturn || return (ntuple(_ -> 0, ndims - 1)..., len)
     return (ret.value..., len)
 end
 
@@ -1151,42 +1184,49 @@ end
     end
 end
 
-# Keep normal `make` dispatch at the public boundary so exact custom methods
-# and `@choosetype` methods win first. The concrete `Val{T}` token then gives
-# the default implementation a specialized signature even when `T` is a
-# Union, which avoids duplicating Union behavior in generated field code.
+# A field tag or @choosetype can select several possible types. Specialize on
+# each chosen type before re-entering four-argument make so inference doesn't
+# widen the recursive call to include unrelated constructors.
+@inline _make_chosen(style, ::Type{T}, source, tags) where {T} =
+    make(style, T, source, tags)
+
+# Re-enter public make after peeling each nullable member so custom methods
+# can handle the remaining type. Only unions need a Val. Wrapping a target
+# like Dict after peeling Nothing can widen Val{Dict} to bare Val.
 function make(style::StructStyle, ::Type{T}, source, tags) where {T}
-    return _make(style, Val{T}(), source, tags)
+    if haskey(tags, :choosetype)
+        return _make_chosen(style, tags.choosetype(source), source, _delete(tags, :choosetype))
+    end
+    if T !== Any && _isuniontype(T)
+        return _make_union(style, Val{T}(), source, tags)
+    end
+    # a `lift` tag decides the value for any field type, structural ones included
+    if !haskey(tags, :lift) && (T <: Tuple || dictlike(style, T) || arraylike(style, T) || noarg(style, T) || structlike(style, T))
+        return make(style, T, source)
+    else
+        return lift(style, T, source, tags)
+    end
 end
 
-function _make(style::StructStyle, ::Val{T}, source, tags) where {T}
-    if haskey(tags, :choosetype)
-        return make(style, tags.choosetype(source), source, _delete(tags, :choosetype))
-    end
-    if T !== Any
-        if _isuniontype(T)
-            selected = _specialuniontype(style, T, source)
-            selected === nothing || return make(style, selected, source, tags)
+function _make_union(style::StructStyle, ::Val{T}, source, tags) where {T}
+    selected = _specialuniontype(style, T, source)
+    selected === nothing || return make(style, selected, source, tags)
+    if T >: Missing && T !== Missing
+        if nulllike(style, source)
+            return make(style, Missing, source, tags)
+        else
+            return make(style, nonmissingtype(T), source, tags)
         end
-        if T >: Missing && T !== Missing
-            if nulllike(style, source)
-                return make(style, Missing, source, tags)
-            else
-                return make(style, nonmissingtype(T), source, tags)
-            end
-        elseif T >: Nothing && T !== Nothing
-            if nulllike(style, source)
-                return make(style, Nothing, source, tags)
-            else
-                return make(style, Base.nonnothingtype(T), source, tags)
-            end
-        end
-        if _isuniontype(T)
-            selected = _uniontype(style, T, source)
-            selected === nothing || return make(style, selected, source, tags)
+    elseif T >: Nothing && T !== Nothing
+        if nulllike(style, source)
+            return make(style, Nothing, source, tags)
+        else
+            return make(style, Base.nonnothingtype(T), source, tags)
         end
     end
-    if T <: Tuple || dictlike(style, T) || arraylike(style, T) || noarg(style, T) || structlike(style, T)
+    selected = _uniontype(style, T, source)
+    selected === nothing || return make(style, selected, source, tags)
+    if !haskey(tags, :lift) && (T <: Tuple || dictlike(style, T) || arraylike(style, T) || noarg(style, T) || structlike(style, T))
         return make(style, T, source)
     else
         return lift(style, T, source, tags)
@@ -1250,20 +1290,60 @@ else
     mem(n) = Memory{Any}(undef, n)
 end
 
-# The value for a field the source did not supply: its declared default, else the null
-# its type admits (`nothing` first, so `Union{Missing,Nothing,T}` matches `lift`), else an
-# error naming the field. The message holds no type, so it is safe under `juliac --trim`.
+# Holds the field values of a struct or NamedTuple target while its source is read.
+# `FieldValuesN` has one field per target field, declared with the target's field type,
+# so a value is stored as it is; a `Memory{Any}` boxes every value that is not already a
+# heap object (numbers, dates, immutable structs). Bit `i - 1` of `assigned` is set once
+# target field `i` holds a value.
+abstract type FieldValues end
+
+const _MAXFIELDVALUES = 64
+
+for n = 1:_MAXFIELDVALUES
+    name = Symbol(:FieldValues, n)
+    params = [Symbol(:T, i) for i = 1:n]
+    fields = [:($(Symbol(:v, i))::$(params[i])) for i = 1:n]
+    @eval mutable struct $name{$(params...)} <: FieldValues
+        assigned::UInt64
+        $(fields...)
+        $name{$(params...)}() where {$(params...)} = new{$(params...)}(UInt64(0))
+    end
+end
+
+const _FIELDVALUES = Tuple(getfield(@__MODULE__, Symbol(:FieldValues, n)) for n = 1:_MAXFIELDVALUES)
+
+# The storage for the field values of target `T`: a `FieldValuesN` for a concrete type
+# with 1 to `_MAXFIELDVALUES` fields, else a `Memory{Any}` (`Vector{Any}` before 1.11).
+@generated function fieldvalues(::Type{T}) where {T}
+    isconcretetype(T) || return :(mem(fieldcount(T)))
+    n = fieldcount(T)
+    1 <= n <= _MAXFIELDVALUES || return :(mem($n))
+    types = Any[]
+    for i = 1:n
+        push!(types, fieldtype(T, i))
+    end
+    FV = _FIELDVALUES[n]{types...}
+    return :($FV())
+end
+
+@inline Base.isassigned(x::FieldValues, i::Int) = (getfield(x, :assigned) >> (i - 1)) & 0x1 == 0x1
+@inline Base.getindex(x::FieldValues, i::Int) = getfield(x, i + 1)
+
+# The value for a field the source did not supply: its declared default converted to the
+# field type, as the type's constructor converts it, else the null its type admits
+# (`nothing` first, so `Union{Missing,Nothing,T}` matches `lift`), else an error naming the
+# field. The message holds no type, so it is safe under `juliac --trim`.
 @noinline _absentfield_error(name) =
     throw(ArgumentError(string("field `", name, "` has no default and is absent from the source")))
 @inline function _absentfield(default, ::Type{FT}, name) where {FT}
-    default === nothing || return default
+    default === nothing || return convert(FT, default)
     Nothing <: FT && return nothing
     Missing <: FT && return missing
     return _absentfield_error(name)
 end
 
 macro _t(i, name)
-    esc(:(isassigned(vals, $i) ? @inbounds(vals[$i])::fieldtype(T, $i) : _absentfield(fielddefault(style, T, $i), fieldtype(T, $i), $name)::fieldtype(T, $i)))
+    esc(:(isassigned(vals, $i) ? @inbounds(vals[$i])::fieldtype(T, $i) : _absentfield(fielddefault(style, T, $name), fieldtype(T, $i), $name)::fieldtype(T, $i)))
 end
 
 @generated function _tuple(::Type{T}, vals, style) where {T}
@@ -1399,20 +1479,19 @@ end
 # specific to `Type{T}`, so running the generator would trigger fresh
 # inference of `collect(Generator{...})` for every target type (measured at
 # ~5-10ms per closure per type)
+
+# Quoting the whole tuple lets callers index a literal without first storing
+# every field name in a temporary tuple on the stack.
 @generated function fieldnamestrings(::Type{T}) where {T}
-    t = Expr(:tuple)
-    for i = 1:fieldcount(T)
-        push!(t.args, String(fieldname(T, i)))
+    names = Vector{String}(undef, fieldcount(T))
+    for i in eachindex(names)
+        names[i] = String(fieldname(T, i))
     end
-    return t
+    return QuoteNode(Tuple(names))
 end
 
 @generated function fieldnamesymbols(::Type{T}) where {T}
-    t = Expr(:tuple)
-    for i = 1:fieldcount(T)
-        push!(t.args, QuoteNode(fieldname(T, i)))
-    end
-    return t
+    return QuoteNode(fieldnames(T))
 end
 
 if VERSION < v"1.11"
@@ -1422,6 +1501,14 @@ else
 end
 
 setval!(vals::T, x, i) where {T} = _setfield!(vals, i, x)
+
+# The assertion raises the same `TypeError` that building the target from a
+# `Memory{Any}` raises for a value of the wrong type.
+@inline function setval!(vals::FieldValues, x, i)
+    setfield!(vals, i + 1, x::fieldtype(typeof(vals), i + 1))
+    setfield!(vals, :assigned, getfield(vals, :assigned) | (UInt64(1) << (i - 1)))
+    return
+end
 
 # Struct-shaped targets are filled by a FieldSink: a source key is matched to
 # a field index (see `cursorhit`/`matchscan` below), then the generated
@@ -1461,7 +1548,7 @@ orderedfields(::StructStyle) = false
 @inline fieldcursor(style, ::FieldMetadata) = NoCursor()
 
 struct FieldSink{T,S,V,M,C}
-    vals::V           # Memory{Any} (immutable/NamedTuple targets) or the instance itself (noarg)
+    vals::V           # `fieldvalues(T)` (immutable/NamedTuple targets) or the instance itself (noarg)
     style::S
     metadata::M       # empty marker or per-field tag NamedTuples, fetched once per `make`
     cursor::C         # NoCursor, or source-owned ordered-key cursor storage
@@ -1534,11 +1621,94 @@ end
     return ex
 end
 
+# On Julia 1.11 and later, use distinct wrapper methods for different levels
+# of struct nesting. Otherwise inference can mistake a repeated caller and
+# callee pair for unbounded recursion, widen the field types and infer the
+# same nested calls repeatedly. Julia 1.10 calls applyeach directly and
+# wraps only fields with a choosetype tag. Wrapping ordinary fields there
+# can increase allocations for self-referential types.
+#
+# The declared field types determine the height, capped for recursive and
+# deeply nested types. A choosetype field tag can select a type of unknown
+# height, so _sinkheight uses the top wrapper for that struct only. Its
+# enclosing structs still use the heights of their declared fields.
+const _MAXHEIGHT = 32
+
+function _structheight(@nospecialize(T), path::Vector{Any}, memo::IdDict{Any,Int})
+    T isa Type || return 0
+    h = get(memo, T, -1)
+    h >= 0 && return h
+    # a type that holds itself, or whose field types keep growing
+    length(path) >= 4 * _MAXHEIGHT && return _MAXHEIGHT
+    for p in path
+        p === T && return _MAXHEIGHT
+    end
+    push!(path, T)
+    h = 0
+    if T isa Union
+        h = max(_structheight(T.a, path, memo), _structheight(T.b, path, memo))
+    elseif T isa DataType
+        for p in T.parameters
+            h = max(h, _structheight(p, path, memo))
+        end
+        if arraylike(T) || dictlike(T)
+            h = max(h, _structheight(eltype(T), path, memo))
+        elseif isconcretetype(T) && structlike(T)
+            for i = 1:fieldcount(T)
+                h = max(h, _structheight(fieldtype(T, i), path, memo))
+            end
+            h += 1
+        elseif isabstracttype(T) && T !== Any && !(T <: Number || T <: AbstractString || T <: AbstractChar || T <: AbstractPattern || T <: Dates.TimeType)
+            # Reserve height 1 for a concrete leaf selected by @choosetype
+            # without collapsing all enclosing structs onto the same wrapper.
+            h = max(h, 1)
+        end
+    end
+    pop!(path)
+    h = min(h, _MAXHEIGHT)
+    memo[T] = h
+    return h
+end
+
+_structheight(@nospecialize(T)) = _structheight(T, Any[], IdDict{Any,Int}())
+
+@generated _heightval(::Type{T}) where {T} = Val(_structheight(T))
+
+@inline _haschoosetype(::NoFieldMetadata) = false
+@generated function _haschoosetype(::FieldMetadata{FT}) where {FT}
+    if FT isa DataType && FT <: Tuple
+        for t in FT.parameters
+            if t isa DataType && t <: NamedTuple && :choosetype in t.parameters[1]
+                return true
+            end
+        end
+    end
+    return false
+end
+
+@inline _sinkheight(::Type{T}, metadata) where {T} =
+    _haschoosetype(metadata) ? Val(_MAXHEIGHT) : _heightval(T)
+
+for h = 0:_MAXHEIGHT
+    @eval @inline _fieldcall(::Val{$h}, style, ::Type{T}, v, tags::@NamedTuple{}) where {T} = make(style, T, v, tags)
+    @eval @inline _fieldcall(::Val{$h}, style, ::Type{T}, v, tags) where {T} = make(style, T, v, tags)
+    @eval @inline _sinkcall(::Val{$h}, style, sink, source) = applyeach(style, sink, source)
+end
+
 # Splice each field type as a literal. Normal `make` dispatch remains visible,
-# including exact custom methods; its default path uses the concrete Val token
-# above for Union targets.
+# including exact custom methods; its default path uses `_make_union`'s concrete
+# `Val{T}` token for Union targets.
 function _fieldmake(j::Int, @nospecialize(ft))
-    return :(make(f.style, $ft, v, sinktag(f.metadata, $j)))
+    @static if VERSION >= v"1.11"
+        return :(_fieldcall(_sinkheight(T, f.metadata), f.style, $ft, v, sinktag(f.metadata, $j)))
+    else
+        # Separate the call with a chooser from calls made while building
+        # the chosen type, so inference keeps the untagged calls distinct.
+        return :(let tags = sinktag(f.metadata, $j)
+            haskey(tags, :choosetype) ? _fieldcall(Val(_MAXHEIGHT), f.style, $ft, v, tags) :
+                                        make(f.style, $ft, v, tags)
+        end)
+    end
 end
 
 @generated function applyfield!(f::FieldSink{T}, i::Int, v) where {T}
@@ -1570,14 +1740,25 @@ function (f::FieldSink{T,S,V,M,C})(k, v) where {T,S,V,M,C}
     return applyfield!(f, i, v)
 end
 
-# Build the sink for one make of `T` (tags fetched exactly once per make) and
-# run the source through it. Generic sources use an allocation-free NoCursor;
-# source integrations can provide private cursor storage for owned key types.
+# The sink for one make of `T` (tags fetched exactly once per make). Generic sources
+# use an allocation-free NoCursor; source integrations can provide private cursor
+# storage for owned key types.
+@inline function fieldsink(style::StructStyle, ::Type{T}, vals) where {T}
+    metadata = fieldmetadata(_fieldtagtuple(style, T))
+    return FieldSink{T}(vals, style, metadata, fieldcursor(style, metadata))
+end
+
+# Run the source through the sink for `T`. The method that calls `_sinkcall` (this one,
+# or `makestruct`) also builds the sink and its storage: passed to another method first,
+# their types, which change with every nesting level, would be arguments of a call that
+# repeats at every level, and inference widens those (see `_MAXHEIGHT`).
 function fillfields!(style::StructStyle, ::Type{T}, vals, source) where {T}
-    tags = _fieldtagtuple(style, T, fieldnamesymbols(T))
-    metadata = fieldmetadata(tags)
-    cursor = fieldcursor(style, metadata)
-    return applyeach(style, FieldSink{T}(vals, style, metadata, cursor), source)
+    sink = fieldsink(style, T, vals)
+    @static if VERSION >= v"1.11"
+        return _sinkcall(_sinkheight(T, sink.metadata), style, sink, source)
+    else
+        return applyeach(style, sink, source)
+    end
 end
 
 makenoarg(style, ::Type{T}, source) where {T} = makenoarg(style, initialize(style, T, source), source)
@@ -1615,8 +1796,14 @@ end
 end
 
 function makestruct(style, ::Type{T}, source) where {T}
-    vals = mem(fieldcount(T))
-    st = fillfields!(style, T, vals, source)
+    # `fillfields!` with storage made here; see `fillfields!` for why it is not passed in
+    vals = fieldvalues(T)
+    sink = fieldsink(style, T, vals)
+    @static if VERSION >= v"1.11"
+        st = _sinkcall(_sinkheight(T, sink.metadata), style, sink, source)
+    else
+        st = applyeach(style, sink, source)
+    end
     if T <: NamedTuple
         return T(_tuple(T, vals, style)), st
     else
@@ -1669,7 +1856,7 @@ function reset!(x::T; style::StructStyle=DefaultStyle()) where {T}
             fname = Meta.quot(fieldname(T, i))
             push!(ex.args, quote
                 if haskey(defs, $fname)
-                    _setfield!(x, $i, defs[$fname])
+                    _setfield!(x, $i, convert(fieldtype(T, $i), defs[$fname]))
                 end
             end)
         end
@@ -1680,7 +1867,7 @@ function reset!(x::T; style::StructStyle=DefaultStyle()) where {T}
         for i = 1:fieldcount(T)
             fname = fieldname(T, i)
             if haskey(defs, fname)
-                _setfield!(x, i, defs[fname])
+                _setfield!(x, i, convert(fieldtype(T, i), defs[fname]))
             end
         end
         return x
@@ -1693,10 +1880,10 @@ include("selectors.jl")
     StructUtils.@choosetype T func
     StructUtils.@choosetype style T func
 
-Convenience macro for defining a `StructUtils.make!` overload for an abstract type `T` where
+Convenience macro for defining `StructUtils.make` overloads for an abstract type `T` where
 `func` is a function that "chooses" a concrete type `S` at runtime. `func` can be one of two forms:
   * `source -> S`
-  * `(source, tags) -> S)`
+  * `(source, tags) -> S`
 
 That is, it either takes just the `source` object that is passed to `make` and must choose a concrete
 type `S`, or it can take both the `source` and a set of fieldtags that may be present for the field
@@ -1732,7 +1919,7 @@ macro choosetype(T, ex)
     esc(quote
         function StructUtils.make(st::StructUtils.StructStyle, ::Type{$T}, source, tags)
             func = $(ex)
-            StructUtils.make(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
+            StructUtils._make_chosen(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
         end
         function StructUtils.make(st::StructUtils.StructStyle, ::Type{$T}, source)
             func = $(ex)
@@ -1745,7 +1932,7 @@ macro choosetype(style, T, ex)
     esc(quote
         function StructUtils.make(st::$(style), ::Type{$T}, source, tags)
             func = $(ex)
-            StructUtils.make(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
+            StructUtils._make_chosen(st, applicable(func, source, tags) ? func(source, tags) : func(source), source, tags)
         end
         function StructUtils.make(st::$(style), ::Type{$T}, source)
             func = $(ex)
