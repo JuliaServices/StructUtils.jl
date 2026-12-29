@@ -1033,12 +1033,17 @@ function (scan::_ShapeScan)(_, v)
     return state
 end
 
-function discover_dims(style, x, ndims::Int)
+# Keep a literal rank visible to inference, including in trimmed builds.
+@inline function discover_dims(style, x, ndims::Int)
     ndims == 1 && return (applylength(x),)
-    scan = _ShapeScan(style, fill(-1, ndims), zeros(Int, ndims), ndims)
+    return _discover_dims(style, x, Val(ndims))
+end
+
+function _discover_dims(style, x, ::Val{N}) where {N}
+    scan = _ShapeScan(style, fill(-1, N), zeros(Int, N), N)
     _measure_axis!(scan, x)
     # An empty outer array leaves all unobserved inner dimensions empty.
-    return ntuple(d -> max(scan.dims[d], 0), ndims)
+    return ntuple(d -> max(scan.dims[d], 0), Val(N))
 end
 
 function _checked_array_length(style, ::Type{T}, dims) where {T}
