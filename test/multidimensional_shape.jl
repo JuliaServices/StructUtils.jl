@@ -9,6 +9,22 @@ end
 StructUtils.lift(style::StopShapeStyle, ::Type{Int}, x::Int) =
     (x, x == style.stop ? StructUtils.EarlyReturn(:stopped) : nothing)
 
+struct DefaultMatrixStyle <: StructUtils.StructStyle
+    destination::Matrix{Int}
+end
+StructUtils.initialize(st::DefaultMatrixStyle, ::Type{Matrix{Int}}, source) = st.destination
+
+struct SmallArrayStyle <: StructUtils.StructStyle end
+StructUtils.arraylimit(::SmallArrayStyle, ::Type{T}) where {T} = 4
+
+struct DynamicMatrixStyle <: StructUtils.StructStyle end
+StructUtils.fixedsizearray(::DynamicMatrixStyle, ::Type{Matrix{Int}}) = false
+
+struct ExplicitShapeStyle <: StructUtils.StructStyle
+    dims::Tuple
+end
+StructUtils.discover_dims(st::ExplicitShapeStyle, ::Type{Matrix{Int}}, source) = st.dims
+
 mutable struct ShapeSource
     values::Vector{Any}
     visits::Int
@@ -54,8 +70,8 @@ end
     @test_throws DimensionMismatch StructUtils.make(SMatrix{0,2,Int}, [1, 2])
     @test_throws DimensionMismatch StructUtils.make(SMatrix{0,2,Int}, [Int[], Int[], Int[]])
     @test size(StructUtils.make(Matrix{Int}, [Int[], Int[]])) == (0, 2)
-    @test StructUtils.make(Matrix{Int}, [1, 2]) == [1, 2]
-    @test StructUtils.make(Array{Int,3}, [[1, 2], [3, 4]]) == [1 3; 2 4]
+    @test_throws DimensionMismatch StructUtils.make(Matrix{Int}, [1, 2])
+    @test_throws DimensionMismatch StructUtils.make(Array{Int,3}, [[1, 2], [3, 4]])
 
     first = ShapeSource(["1", "2"])
     second = ShapeSource(["3", "4"])
@@ -86,4 +102,51 @@ end
     target = fill(9, 2, 2)
     StructUtils.make!(target, [[1]])
     @test target == [1 9; 9 9]
+end
+
+@testset "multidimensional construction and updates" begin
+    source = [[1, 2], [3, 4]]
+    for construct in (StructUtils.make, StructUtils.make!)
+        @test construct(Matrix{Int}, source) == [1 3; 2 4]
+        @test size(construct(Array{Int,3}, [source])) == (2, 2, 1)
+        @test size(construct(Matrix{Int}, Any[])) == (0, 0)
+        @test size(construct(Array{Int,3}, [Any[], Any[]])) == (0, 0, 2)
+        @test_throws DimensionMismatch construct(Matrix{Int}, [1, 2])
+        @test_throws DimensionMismatch construct(Matrix{Int}, Any[[1], 2])
+        @test_throws DimensionMismatch construct(Array{Int,3}, [[Int[]], [Int[], Int[]]])
+        @test_throws DimensionMismatch construct(Matrix{String}, [["a"], ["b", "c"]])
+        @test construct(Matrix{Int}, [2 => [3, 4], 1 => [1, 2]]) == [1 3; 2 4]
+        @test_throws DimensionMismatch construct(Matrix{Int}, [1 => [1], 1 => [2]])
+    end
+    @test StructUtils.make!(Matrix{Int}, source; style=StopShapeStyle(4)) == [1 3; 2 4]
+    @test_throws DimensionMismatch StructUtils.make!(Matrix{Int}, source; style=StopShapeStyle(2))
+    @test StructUtils.make(Matrix{Int}, source, DynamicMatrixStyle()) == [1 3; 2 4]
+    @test_throws DimensionMismatch StructUtils.make(Matrix{Int}, [1 => [1], 1 => [2]], DynamicMatrixStyle())
+
+    defaults = fill(7, 2, 2)
+    style = DefaultMatrixStyle(defaults)
+    @test StructUtils.make!(Matrix{Int}, [[5]]; style=style) === defaults
+    @test defaults == [5 7; 7 7]
+    @test StructUtils.make!(style, Matrix{Int}, [[8, 6]]) === defaults
+    @test defaults == [8 7; 6 7]
+    @test StructUtils.make!(Matrix{Int}, [1, 2]; style=ExplicitShapeStyle((1, 2))) == [1 2]
+    for dims in ((2,), (-1, 2))
+        @test_throws DimensionMismatch StructUtils.make(Matrix{Int}, source, ExplicitShapeStyle(dims))
+        @test_throws DimensionMismatch StructUtils.make!(Matrix{Int}, source; style=ExplicitShapeStyle(dims))
+    end
+end
+
+@testset "array element budget" begin
+    style = SmallArrayStyle()
+    square = [[1, 2], [3, 4]]
+    rectangle = [[1, 2, 3], [4, 5, 6]]
+    @test StructUtils.make(Matrix{Int}, square, style) == [1 3; 2 4]
+    @test StructUtils.make!(Matrix{Int}, square; style=style) == [1 3; 2 4]
+    @test_throws DimensionMismatch StructUtils.make(Matrix{Int}, rectangle, style)
+    @test_throws DimensionMismatch StructUtils.make!(Matrix{Int}, rectangle; style=style)
+    @test_throws DimensionMismatch StructUtils.make(SMatrix{3,2,Int}, rectangle, style)
+    @test_throws DimensionMismatch StructUtils.make(Matrix{Int}, rectangle, WrapStyle(style))
+    target = fill(0, 3, 2)
+    StructUtils.make!(target, rectangle; style=style)
+    @test target == [1 4; 2 5; 3 6]
 end

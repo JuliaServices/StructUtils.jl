@@ -221,11 +221,15 @@ fielddefault
 """
     StructUtils.initialize(::StructStyle, T, source) -> T
 
-In `StructUtils.make`, this function is called to initialize a new instance of `T`,
-when `T` is `dictlike`, `arraylike`, or `noarg`. The `source` is passed from the call to `make`,
-and can be used for initialization if appropriate.
-The default implementation of `initialize` is to call `T()` or `T(undef, 0)`
-for `<:AbstractArray` types.
+Allocate a destination for `make!(T, source)` or for `make` on a dictionary,
+growable array or `noarg` type. Fixed-size `make` uses [`discover_dims`](@ref)
+and [`arrayfromdata`](@ref) instead.
+
+The default multidimensional array initializer allocates storage for the
+validated shape. Construction must fill that storage completely. An overload
+can instead supply a destination with defaults for a partial update. It must
+initialize every cell the update may leave untouched and enforce its own
+allocation limits. Calling `initialize` alone does not populate the array.
 """
 function initialize end
 
@@ -234,7 +238,8 @@ initialize(st::StructStyle, T::Type, @nospecialize(source)) =
 
 function initialize(st::StructStyle, ::Type{A}, source) where {A<:AbstractArray}
     if ndims(A) > 1
-        dims = discover_dims(st, source, ndims(A))
+        dims = discover_dims(st, A, source)
+        _checked_array_length(st, A, dims)
         return A(undef, dims)
     else
         return A(undef, 0)
@@ -270,8 +275,8 @@ called by `StructUtils.make` to determine if `T` is array-like. The default
 implementation returns `true` for `<:AbstractArray`, `<:AbstractSet`, `<:Tuple`,
 `<:Base.Generator`, and `<:Core.SimpleVector` types, and `false` for `<:AbstractArray{T,0}`.
 
-Once `initialize` is called, `StructUtils.make` will call `push!` to add values
-to the array-like object.
+Growable destinations use `push!`. See [`fixedsizearray`](@ref) for
+destinations filled by index.
 """
 function arraylike end
 
@@ -304,6 +309,23 @@ fixedsizearray(::Type) = false
 fixedsizearray(::Type{<:AbstractArray{T,N}}) where {T,N} = N > 1
 fixedsizearray(::Type{<:AbstractSet}) = false
 fixedsizearray(st::StructStyle, T::Type) = _parenttrait(fixedsizearray, st, T)
+
+"""
+    StructUtils.arraylimit(style::StructStyle, ::Type{T}) -> Int
+
+Maximum number of elements in one preallocated array of type `T`. Override
+this for a style to impose a smaller budget. The default inherits from
+[`parentstyle`](@ref) and otherwise uses `typemax(Int)`. Exceeding the limit
+throws `DimensionMismatch` before allocating the destination.
+
+This applies to fixed-size `make` and default multidimensional initialization.
+It does not count nested allocations, growable collections or caller-owned
+storage, and is independent of any input size or depth limit in a reader.
+"""
+function arraylimit(st::StructStyle, T::Type)
+    parent = parentstyle(st)
+    return parent === nothing ? typemax(Int) : arraylimit(parent, T)
+end
 
 """
     StructUtils.structlike(x) -> Bool
@@ -979,35 +1001,69 @@ function applylength(x)
     end
 end
 
-# recursively build up multidimensional array dimensions
-# "[[1.0],[2.0]]" => (1, 2)
-# "[[1.0,2.0]]" => (2, 1)
-# "[[[1.0]],[[2.0]]]" => (1, 1, 2)
-# "[[[1.0],[2.0]]]" => (1, 2, 1)
-# "[[[1.0,2.0]]]" => (2, 1, 1)
-# length of innermost array is 1st dim
-function discover_dims(style, x, ndims::Int)
-    @assert arraylike(style, x)
-    len = applylength(x)
-    if ndims == 1
-        return (len,)
-    end
+# Check the entire inferred shape before sizing the destination. Share one
+# counter per axis across siblings, with axis 1 at the innermost level.
+mutable struct _ShapeScan{S}
+    style::S
+    dims::Vector{Int}
+    counts::Vector{Int}
+    axis::Int
+end
 
-    ret = applyeach(x) do _, v
-        return arraylike(style, v) ? EarlyReturn(discover_dims(style, v, ndims - 1)) : EarlyReturn(())
+function _measure_axis!(scan::_ShapeScan, x)
+    arraylike(scan.style, x) || throw(DimensionMismatch("expected a nested array"))
+    d = scan.axis
+    scan.counts[d] = 0
+    # As with applylength, measure the source without applying user conversions.
+    state = applyeach(scan, x)
+    n = scan.counts[d]
+    expected = scan.dims[d]
+    expected == -1 || expected == n || throw(DimensionMismatch("inconsistent array dimensions"))
+    scan.dims[d] = n
+    return state
+end
+
+function (scan::_ShapeScan)(_, v)
+    d = scan.axis
+    scan.counts[d] = Base.checked_add(scan.counts[d], 1)
+    d == 1 && return nothing # an array-valued element is a single value
+    scan.axis = d - 1
+    state = _measure_axis!(scan, v)
+    scan.axis = d
+    return state
+end
+
+function discover_dims(style, x, ndims::Int)
+    ndims == 1 && return (applylength(x),)
+    scan = _ShapeScan(style, fill(-1, ndims), zeros(Int, ndims), ndims)
+    _measure_axis!(scan, x)
+    # An empty outer array leaves all unobserved inner dimensions empty.
+    return ntuple(d -> max(scan.dims[d], 0), ndims)
+end
+
+function _checked_array_length(style, ::Type{T}, dims) where {T}
+    if T <: AbstractArray && length(dims) != ndims(T)
+        throw(DimensionMismatch("wrong number of array dimensions"))
     end
-    # an empty array has no element to measure, so its inner dimensions are empty too
-    ret isa EarlyReturn || return (ntuple(_ -> 0, ndims - 1)..., len)
-    return (ret.value..., len)
+    n = 1
+    for d in dims
+        d isa Integer && d >= 0 || throw(DimensionMismatch("expected nonnegative integer dimensions"))
+        n = Base.checked_mul(n, Int(d))
+    end
+    n <= arraylimit(style, T) || throw(DimensionMismatch("array exceeds element limit"))
+    Base.checked_mul(n, Base.elsize(Vector{eltype(T)}))
+    return n
 end
 
 """
     StructUtils.discover_dims(style, ::Type{T}, source) -> Tuple
 
 Discover the dimensions for a fixed-size array type `T`. By default,
-delegates to `discover_dims(style, source, ndims(T))` to scan the source object.
-Override for types where dimensions are encoded in the type itself
-(e.g. `StaticArrays.StaticArray`), avoiding the need to scan the source.
+checks that the nested source has a consistent length at every axis before
+allocation. Inferred shapes require a repeatable source. Override for types
+where dimensions are encoded in the type itself (e.g. `StaticArrays.StaticArray`)
+to support a single traversal. Return nonnegative integer dimensions in
+Julia axis order.
 """
 discover_dims(style, ::Type{T}, source) where {T} = discover_dims(style, source, ndims(T))
 
@@ -1052,6 +1108,9 @@ function (f::MultiDimClosure{S,A})(i::Int, val) where {S,A}
         val, st = make(f.style, eltype(f.arr), val)
         setindex!(f.arr, val, f.dims...)
     else
+        for d in 1:(f.cur_dim[] - 1)
+            size(f.arr, d) == 1 || throw(DimensionMismatch("only singleton axes can be omitted"))
+        end
         indices = ntuple(dim -> f.dims[dim], Val(ndims(f.arr)))
         checkbounds(Bool, f.arr, indices...) || throw(DimensionMismatch("input exceeds multidimensional array shape"))
         val, st = make(f.style, eltype(f.arr), val)
@@ -1074,6 +1133,8 @@ end
     StructUtils.make(T, source, style) -> T
     StructUtils.make(style, T, source) -> Tuple{T, Any}
     StructUtils.make!(style, x::T, source)
+    StructUtils.make!(T, source; style=DefaultStyle()) -> T
+    StructUtils.make!(x, source; style=DefaultStyle())
 
 Construct a struct of type `T` from `source` using the given `style`. The `source` can be any
 type of object, and the `style` can be any `StructStyle` subtype (default `StructUtils.DefaultStyle()`).
@@ -1085,9 +1146,13 @@ the automatic "all argument" constructor that structs have defined by default (e
 `make` calls `applyeach` on the `source` object, where the key-value pairs
 from `source` will be used in constructing `T`.
 
-For a multidimensional array type `T`, the shape comes from the first element at each
-nesting level of `source`; if any other nested array is longer or shorter, `make`
-throws a `DimensionMismatch`.
+For a multidimensional array, `make` and the default `make!(T, source)`
+require complete coverage. Inferred dimensions require one level of nesting
+per axis and equal lengths at each level, with the innermost axis first.
+Array-valued elements can have different lengths. A type with known dimensions
+can omit inner singleton axes. Integer keys select positions and later writes
+to the same position win. Inconsistent shapes or missing positions throw
+`DimensionMismatch`. See [`arraylimit`](@ref) for an optional element budget.
 
 Before structural construction, `make` calls [`StructUtils.lower`](@ref) on a
 root source for which [`StructUtils.structlike`](@ref) is `false`. Struct-like
@@ -1099,9 +1164,10 @@ The main difference between this and the 2nd definition is that the 3rd definiti
 the `make` function to return a tuple of the constructed struct and any side-effect state
 derived from making the struct.
 
-The 4th definition allows passing in an already-constructed instance of `T` (`x`),
-which must be mutable, and source key-value pairs will be applied as
-to `x` as source keys are matched to struct field names.
+Passing a mutable instance to `make!` updates only the supplied positions or
+fields. The type form `make!(T, source)` calls [`initialize`](@ref) and returns
+the resulting instance. A custom initializer can supply defaults for omitted
+positions, just like an existing instance.
 
 For structs, `fieldtags` will be accounted for and certain tags can be used
 to influence the construction of the struct.
@@ -1435,11 +1501,30 @@ function (f::FixedArrayClosure{A,S})(_, v) where {A,S}
     return st
 end
 
+# Both constructors use this only for fresh storage. Count distinct positions
+# rather than writes, since an integer key can occur more than once.
+function _fill_multidim!(style, buf, source)
+    n = ndims(buf)
+    filled = falses(length(buf))
+    st = applyeach(style, MultiDimClosure(style, buf, ones(Int, n), Ref(n), filled), source)
+    all(filled) || throw(DimensionMismatch("input does not fill multidimensional array shape"))
+    return st
+end
+
+# The existing three-argument hook returns the destination itself. Only our
+# fallback promises fresh storage. Preserve overloads on style, type or source
+# without wrapping any of those arguments or guessing defaults from cell values.
+const _array_initializer = which(initialize, (StructStyle, Type{AbstractArray}, Any))
+function _uses_default_array_initializer(style, ::Type{T}, source) where {T}
+    return T <: AbstractArray && ndims(T) > 1 &&
+        which(initialize, (typeof(style), Type{T}, typeof(source))) === _array_initializer
+end
+
 function makearray(style, ::Type{T}, source) where {T}
     if fixedsizearray(style, T)
         ET = eltype(T)
         dims = discover_dims(style, T, source)
-        L = prod(dims)
+        L = _checked_array_length(style, T, dims)
         if VERSION >= v"1.11"
             data = Memory{ET}(undef, L)
         else
@@ -1448,9 +1533,7 @@ function makearray(style, ::Type{T}, source) where {T}
         N = length(dims)
         if N > 1
             buf = reshape(data, dims)
-            filled = falses(L)
-            st = applyeach(style, MultiDimClosure(style, buf, ones(Int, N), Ref(N), filled), source)
-            all(filled) || throw(DimensionMismatch("input does not fill multidimensional array shape"))
+            st = _fill_multidim!(style, buf, source)
         else
             idx = Ref(1)
             st = applyeach(style, FixedArrayClosure(data, style, idx), source)
@@ -1458,7 +1541,11 @@ function makearray(style, ::Type{T}, source) where {T}
         end
         return arrayfromdata(T, data, dims), st
     else
-        return @inline makearray(style, initialize(style, T, source), source)
+        x = initialize(style, T, source)
+        if _uses_default_array_initializer(style, T, source)
+            return x, _fill_multidim!(style, x, source)
+        end
+        return @inline makearray(style, x, source)
     end
 end
 
@@ -1832,7 +1919,11 @@ function make!(style::StructStyle, ::Type{T}, source) where {T}
         return source
     end
     x = initialize(style, T, source)
-    make!(style, x, source)
+    if _uses_default_array_initializer(style, T, source)
+        _fill_multidim!(style, x, source)
+    else
+        make!(style, x, source)
+    end
     return x
 end
 
